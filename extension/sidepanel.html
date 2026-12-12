@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI Forensics & Transparency</title>
+  <link rel="stylesheet" href="sidepanel.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="title-row">
+      <div class="brand">
+        <span class="logo">🔍</span>
+        <h1 data-i18n="appTitle">YZ Adli Analiz & Şeffaflık</h1>
+      </div>
+      <div class="top-right">
+        <span id="status" class="status offline" title="">
+          <span id="statusDot">🔴</span><span id="statusText" class="status-text"></span>
+        </span>
+        <div class="lang-toggle" role="group" data-i18n-title="langTip" title="">
+          <button id="langTr" data-lang="tr" type="button">TR</button>
+          <span class="sep">|</span>
+          <button id="langEn" data-lang="en" type="button">EN</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="mode-selector" role="radiogroup" data-i18n-title="modeGroup">
+      <button type="button" class="mode-btn" data-mode="fast" role="radio" data-i18n-title="modeFastTip">
+        <span class="mode-ico">⚡</span><span data-i18n="modeFast">Hızlı</span>
+      </button>
+      <button type="button" class="mode-btn" data-mode="max" role="radio" data-i18n-title="modeMaxTip">
+        <span class="mode-ico">🎯</span><span data-i18n="modeMax">Maks. Doğruluk</span>
+      </button>
+    </div>
+    <p id="modeDesc" class="mode-desc"></p>
+  </header>
+
+  <div id="offlineBanner" class="banner" hidden data-i18n-html="offlineBanner"></div>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="text" role="tab" data-i18n="tabText"></button>
+    <button class="tab" data-tab="image" role="tab" data-i18n="tabImage"></button>
+    <button class="tab" data-tab="code" role="tab" data-i18n="tabCode"></button>
+    <button class="tab" data-tab="audio" role="tab" data-i18n="tabAudio"></button>
+    <button class="tab" data-tab="video" role="tab" data-i18n="tabVideo"></button>
+    <button class="tab" data-tab="capture" role="tab" data-i18n="tabCapture"></button>
+  </nav>
+
+  <main>
+    <!-- 1. Document & Text -->
+    <section id="tab-text" class="tab-panel active">
+      <div class="card">
+        <textarea id="textInput" rows="8" data-i18n-placeholder="textPlaceholder"></textarea>
+        <div class="row between muted small" style="margin-bottom:8px">
+          <span id="textCount">0</span>
+        </div>
+        <div class="row gap">
+          <button id="btnAnalyzeText" class="btn primary" data-i18n="analyzeText"></button>
+          <button id="btnClearText" class="btn ghost" data-i18n="clear"></button>
+        </div>
+        <hr />
+        <div class="muted small" style="margin-bottom:6px" data-i18n="orDoc"></div>
+        <label id="docDropzone" class="dropzone compact">
+          <input id="docInput" type="file" accept=".pdf,.pptx,.docx,.tex,.latex,.txt,.md,application/pdf,application/x-tex,text/x-tex" hidden />
+          <span data-i18n="docDrop"></span>
+        </label>
+        <div class="row between wrap" style="margin-top:8px;gap:8px">
+          <span id="docName" class="muted small" data-i18n="noFile"></span>
+          <button id="btnAnalyzeDoc" class="btn primary" disabled data-i18n="docAnalyze"></button>
+        </div>
+      </div>
+      <div id="textProgress"></div>
+      <div id="textError" class="error-box" hidden></div>
+      <div id="textResult" class="result"></div>
+    </section>
+
+    <!-- 2. Image Forensics -->
+    <section id="tab-image" class="tab-panel"><div class="pane-host" data-source="upload"></div></section>
+
+    <!-- 3. Multi-Language Code Forensics -->
+    <section id="tab-code" class="tab-panel">
+      <div class="card">
+        <div class="row between wrap" style="margin-bottom:8px;gap:8px">
+          <label class="row gap small">
+            <span class="muted" data-i18n="codeLangLabel"></span>
+            <select id="codeLangSelect" class="select">
+              <option value="auto" data-i18n="langAuto">🌐 Otomatik Algıla</option>
+              <option value="python">Python (.py)</option>
+              <option value="cpp">C++ (.cpp / .hpp)</option>
+              <option value="c">C (.c / .h)</option>
+              <option value="javascript">JavaScript (.js)</option>
+              <option value="typescript">TypeScript (.ts)</option>
+              <option value="jsx">JSX (.jsx)</option>
+              <option value="tsx">TSX (.tsx)</option>
+              <option value="java">Java (.java)</option>
+              <option value="csharp">C# (.cs)</option>
+              <option value="go">Go (.go)</option>
+              <option value="rust">Rust (.rs)</option>
+              <option value="php">PHP (.php)</option>
+              <option value="ruby">Ruby (.rb)</option>
+              <option value="html">HTML (.html)</option>
+              <option value="css">CSS (.css)</option>
+              <option value="latex">LaTeX (.tex)</option>
+              <option value="shell">Shell (.sh)</option>
+              <option value="sql">SQL (.sql)</option>
+            </select>
+          </label>
+          <label class="btn small-btn" for="codeFileInput" data-i18n="loadCodeFile"></label>
+          <input id="codeFileInput" type="file" accept=".py,.cpp,.c,.h,.hpp,.js,.ts,.jsx,.tsx,.java,.cs,.go,.rs,.php,.rb,.html,.css,.tex,.sh,.sql,text/plain" hidden />
+        </div>
+        <textarea id="codeInput" rows="11" spellcheck="false" class="mono" data-i18n-placeholder="codePlaceholder"></textarea>
+        <div class="row gap wrap">
+          <button id="btnAnalyzeCode" class="btn primary" data-i18n="analyzeCode"></button>
+          <button id="btnClearCode" class="btn ghost" data-i18n="clear"></button>
+        </div>
+      </div>
+      <div id="codeProgress"></div>
+      <div id="codeError" class="error-box" hidden></div>
+      <div id="codeResult" class="result"></div>
+    </section>
+
+    <!-- 4. Audio Deepfake & Acoustic Forensics -->
+    <section id="tab-audio" class="tab-panel">
+      <div class="card">
+        <label id="audioDropzone" class="dropzone">
+          <input id="audioInput" type="file" accept=".wav,.mp3,.ogg,.m4a,.flac,audio/*" hidden />
+          <span data-i18n="audioDrop"></span>
+        </label>
+        <div id="audioPreviewBox" hidden style="margin-top:10px">
+          <div id="audioFileName" class="small" style="margin-bottom:6px;font-weight:600"></div>
+          <audio id="audioPlayer" controls style="width:100%;height:36px"></audio>
+        </div>
+        <div class="row gap wrap" style="margin-top:10px">
+          <button id="btnAnalyzeAudio" class="btn primary" disabled data-i18n="analyzeAudio"></button>
+          <button id="btnClearAudio" class="btn ghost" data-i18n="clear"></button>
+        </div>
+      </div>
+      <div id="audioProgress"></div>
+      <div id="audioError" class="error-box" hidden></div>
+      <div id="audioResult" class="result"></div>
+    </section>
+
+    <!-- 5. Fast & CPU-Safe Video Forensics -->
+    <section id="tab-video" class="tab-panel">
+      <div class="card">
+        <label id="videoDropzone" class="dropzone">
+          <input id="videoInput" type="file" accept=".mp4,.mov,.webm,.mkv,video/*" hidden />
+          <span data-i18n="videoDrop"></span>
+        </label>
+        <div id="videoPreviewBox" hidden style="margin-top:10px">
+          <div id="videoFileName" class="small" style="margin-bottom:6px;font-weight:600"></div>
+          <video id="videoPlayer" controls preload="metadata" class="video-preview"></video>
+        </div>
+        <div class="row gap wrap" style="margin-top:10px">
+          <button id="btnAnalyzeVideo" class="btn primary" disabled data-i18n="analyzeVideo"></button>
+          <button id="btnClearVideo" class="btn ghost" data-i18n="clear"></button>
+        </div>
+      </div>
+      <div id="videoProgress"></div>
+      <div id="videoError" class="error-box" hidden></div>
+      <div id="videoResult" class="result"></div>
+    </section>
+
+    <!-- 6. Screenshot + OCR -->
+    <section id="tab-capture" class="tab-panel"><div class="pane-host" data-source="capture"></div></section>
+  </main>
+
+  <!-- Reusable image pane (screenshot capture or upload) -->
+  <template id="tpl-pane">
+    <div class="pane">
+      <div class="card source-capture" hidden>
+        <div class="row gap wrap">
+          <button class="btn primary btn-capture" data-i18n="captureRegion"></button>
+          <button class="btn btn-visible" data-i18n="captureVisible"></button>
+        </div>
+        <p class="muted small capture-hint" data-i18n="captureHint"></p>
+        <div class="muted small or-line" data-i18n="uploadInstead"></div>
+        <label class="dropzone compact"><input type="file" accept="image/*" hidden /><span data-i18n="uploadOrDrop"></span></label>
+      </div>
+      <div class="card source-upload" hidden>
+        <label class="dropzone"><input type="file" accept="image/*" hidden /><span data-i18n="uploadOrDrop"></span></label>
+      </div>
+
+      <div class="card preview-card" hidden>
+        <img class="preview-img" alt="preview" />
+        <div class="muted small preview-meta"></div>
+        <div class="row gap wrap actions">
+          <button class="btn primary btn-analyze" data-i18n="analyzeImage"></button>
+          <button class="btn btn-ocr" data-i18n="extractText"></button>
+        </div>
+      </div>
+
+      <div class="busy" hidden><div class="spinner"></div><span class="busy-text"></span></div>
+      <div class="pane-progress"></div>
+      <div class="error-box" hidden></div>
+
+      <div class="card ocr-card" hidden>
+        <p class="ocr-prompt" data-i18n="ocrPrompt"></p>
+        <textarea class="ocr-text" rows="7"></textarea>
+        <div class="muted small ocr-meta"></div>
+        <button class="btn primary btn-confirm" data-i18n="confirmAnalyze"></button>
+      </div>
+
+      <div class="text-progress"></div>
+      <div class="text-error error-box" hidden></div>
+      <div class="result text-result"></div>
+      <div class="result image-result"></div>
+    </div>
+  </template>
+
+  <script src="i18n.js"></script>
+  <script src="api.js"></script>
+  <script src="render.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

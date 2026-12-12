@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "AI Transparency & Detection / YZ Şeffaflık & Tespit",
+  "version": "1.0.0",
+  "description": "Local-first AI text / image / code detection with OCR. Yerel çalışan YZ tespit aracı (TR/EN).",
+  "minimum_chrome_version": "114",
+  "permissions": ["sidePanel", "storage", "activeTab", "scripting", "tabs"],
+  "host_permissions": ["http://127.0.0.1:8000/*", "<all_urls>"],
+  "background": { "service_worker": "background.js" },
+  "side_panel": { "default_path": "sidepanel.html" },
+  "action": {
+    "default_title": "AI Transparency & Detection",
+    "default_icon": { "16": "icons/icon16.png", "48": "icons/icon48.png", "128": "icons/icon128.png" }
+  },
+  "icons": { "16": "icons/icon16.png", "48": "icons/icon48.png", "128": "icons/icon128.png" }
+}

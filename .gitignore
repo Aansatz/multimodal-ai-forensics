@@ -1,0 +1,50 @@
+# Virtual environments
+.venv/
+venv/
+backend/.venv/
+backend/venv/
+ENV/
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Model caches & heavy weights (keep GitHub repo < 5 MB)
+hf_cache/
+.cache/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+*.gguf
+*.ckpt
+*.h5
+
+# Sample media & binary documents
+*.mp4
+*.mov
+*.webm
+*.mkv
+*.avi
+*.wav
+*.mp3
+*.ogg
+*.m4a
+*.flac
+*.pdf
+*.pptx
+*.docx
+
+# Secrets, OS & IDE metadata
+.env
+.env.*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

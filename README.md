@@ -1,96 +1,81 @@
-# 🔍 Multimodal AI Forensics & Transparency (Local-First • TR / EN)
+# Multimodal AI Forensics — Local Server & Chrome Extension Edition
 
-**[TR]** Tamamen yerel çalışan (**127.0.0.1:8000**, dış sunucuya veri göndermez), kalibre nöral modeller (**%85 Nöral Sinyal + %15 Adli / Stilometri Füzyonu**) üzerine kurulu **Python FastAPI** sunucusu ve **Chrome Eklentisi (Manifest V3 – Side Panel)**.  
-**[EN]** A 100% local-first (**127.0.0.1:8000**, zero cloud data upload) multimodal AI detection & explainable forensics suite powered by a **Python FastAPI** backend and a **Chrome Extension (Manifest V3 – Side Panel)** with instant **TR | EN** language switching.
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-green.svg)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688.svg)](https://fastapi.tiangolo.com/)
+[![Chrome Extension](https://img.shields.io/badge/Extension-Manifest%20V3-4285F4.svg)](https://developer.chrome.com/docs/extensions/mv3/)
 
----
+**Multimodal AI Forensics** is a local-first, white-box AI detection and transparency suite designed to analyze **Documents & Text (including LaTeX/Overleaf), Images, Multi-Language Source Code, Audio, Video, and Live Screen Captures (OCR)** directly on your machine—with zero cloud uploads and zero API costs.
 
-## ✨ Modüller / Modules (6 Tabs)
-
-| Sekme / Tab | Endpoint | Türkçe Açıklama | English Description |
-|---|---|---|---|
-| **📄 Belge & Metin** *(Document & Text)* | `POST /analyze/text`<br>`POST /analyze/document` | Doğrudan metin, **Overleaf / LaTeX (`.tex`)**, `.pdf`, `.pptx`, `.docx`, `.txt`, `.md`. Önsöz/matematik temizleme (`latex_cleaner.py`), bölüm ısı haritası, gömülü görsel taraması, XML AI-sunum izleri (`Gamma`, `Tome`, `Canva`) ve sayfa numaralı **Adli Kanıtlar** (AI parlatma kalıpları vs. insan yazım/taslak izleri + Stil Kırılması Teşhisi). | Raw prose, **Overleaf / LaTeX (`.tex`)**, `.pdf`, `.pptx`, `.docx`, `.txt`, `.md`. Automatic LaTeX preamble/math stripping, per-section heatmap, embedded figure scanning, OOXML AI-builder metadata, and quoted page-numbered **Forensic Evidence** (LLM clichés vs. human draft artifacts + Style-Shift Diagnosis). |
-| **🖼️ Görsel** *(Image)* | `POST /analyze/image` | Pretrained Swin/ViT dedektörleri (`Organika/sdxl-detector` + `umm-maybe/AI-image-detector`) + EXIF/C2PA/PNG metaverisi + 2B FFT log-genlik spektrumu ısı haritası. | Pretrained Swin/ViT ensemble + EXIF/C2PA/PNG provenance signatures + 2D FFT log-magnitude spectrum visualizer (resilient to WhatsApp/JPEG compression). |
-| **💻 Kod** *(Code)* | `POST /analyze/code` | 20 uzantı (`.py`, `.cpp`, `.c`, `.h`, `.hpp`, `.js`, `.ts`, `.jsx`, `.tsx`, `.java`, `.cs`, `.go`, `.rs`, `.php`, `.rb`, `.html`, `.css`, `.tex`, `.sh`, `.sql`). `Qwen2.5-Coder` ile **Code-Binoculars**, **Fast-DetectGPT eğriliği ($d$)**, **İlk-5 token isabeti** ve **Satır Bazlı Şaşkınlık Isı Haritası**. | 20 code extensions with auto-detection. Dual-LM `Qwen2.5-Coder` computing **Code-Binoculars**, **Fast-DetectGPT curvature ($d$)**, **Top-5 hit rate & mean log-rank**, plus a **Line-by-Line Surprisal Heatmap**. |
-| **🎙️ Ses** *(Audio)* | `POST /analyze/audio` | `.wav`, `.mp3`, `.ogg`, `.m4a`, `.flac`. `MelodyMachine/Deepfake-audio-detection-V2` (4 sn pencereler, tepe+ortalama füzyonu) + **Mel-Spektrogram PNG** + 8–12 kHz vokoder kesilmesi, spektral düzlük ve ZCR varyansı. | `.wav`, `.mp3`, `.ogg`, `.m4a`, `.flac`. Windowed Wav2Vec2 deepfake detection + dark-UI **Mel-Spectrogram PNG** + high-frequency vocoder roll-off, spectral flatness & ZCR variance. |
-| **🎬 Video** *(Video)* | `POST /analyze/video` | `.mp4`, `.mov`, `.webm`, `.mkv` (≤ 50 MB). OpenCV ile doğrudan zaman damgası anahtar kare örnekleme (Hızlı: 3 kare, Maks: 5 kare, ≤512px) + ilk 15 sn 16 kHz ses deepfake analizi + `Sora`/`Runway`/`Kling`/`Pika`/`Luma`/`Veo`/`HeyGen`/`C2PA` konteyner imzaları (<30–45 sn CPU garantisi). | `.mp4`, `.mov`, `.webm`, `.mkv` (≤ 50 MB). Direct OpenCV keyframe seeking (3 frames Fast, 5 frames Max, ≤512px) + first-15s 16 kHz audio deepfake scan + `Sora`/`Runway`/`Kling`/`Pika`/`Luma`/`Veo`/`HeyGen`/`C2PA` container checks (<30–45s CPU budget). |
-| **✂️ Ekran + OCR** *(Screenshot + OCR)* | `POST /ocr` | Aktif sekmede bölge seçimi → görsel adli analizi veya ONNX RapidOCR metin okuma → düzenlenebilir onay kutusu → metin analizi. | On-page region capture overlay → image forensics or pure-ONNX RapidOCR text extraction → editable confirmation step → neural text analysis. |
+> **Repository Scope Notice:**  
+> This repository contains the **Local Backend Server (FastAPI) + Chrome Extension (Manifest V3)** edition. All neural models and forensic pipelines run locally on `127.0.0.1:8000` for maximum privacy. The standalone / cloud-backed **Desktop & Mobile Application** edition will be developed and maintained in a separate repository.
 
 ---
 
-## ⚙️ Donanım Dostu Mimari & Kalibrasyon / Hardware-Aware Architecture
+## Why Local-First & White-Box?
 
-- **CPU `torch.float32` Hız Kuralı / Native CPU `float32` Rule:** CPU üzerinde 10–20× yavaş emülasyona yol açan `bfloat16` **asla** kullanılmaz; CPU'da daima yerel AVX2 `torch.float32`, yalnızca CUDA GPU varsa `bfloat16`/`float16` seçilir.
-- **Tek-Slot Bellek Yöneticisi (`backend/core/model_manager.py`):** Aynı anda birden fazla ağır model RAM'de tutulmaz; her aşama sonrasında `del model; gc.collect()` çalıştırılır.
-- **Standart Karar Bantları / Calibrated Verdict Bands:**
-  - `0–35%`: **İnsan Üretimi** / *Likely Human*
-  - `35–60%`: **Hibrit veya AI Destekli (Belirsiz)** / *Hybrid or AI-Assisted (Uncertain)*
-  - `60–100%`: **Yüksek AI Olasılığı** / *Likely AI-Generated*
-- **Veri Yeterliliği Koruması / Data Sufficiency Guardrail (`low_confidence: true`):** Kod `< 30` token, metin `< 60` kelime, ses `< 2` sn olduğunda yanıltıcı skor üretilmez.
+Most commercial AI detectors are cloud-based black boxes that upload your unpublished papers, proprietary code, or private media to third-party servers and return a single unexplained percentage. **Multimodal AI Forensics** takes a different approach:
+
+* **100% Local & Private:** Your files never leave your computer. Ideal for unpublished academic manuscripts, thesis drafts, competition reports, and proprietary codebases.
+* **White-Box Forensic Evidence:** Instead of an opaque score, the system provides concrete mathematical and linguistic evidence—quoted page-numbered clues, section heatmaps, 2D FFT frequency spectra, Mel-Spectrograms, and line-by-line code surprisal heatmaps.
+* **Calibrated Fusion Architecture:** In **Max Accuracy** mode, every modality prioritizes calibrated neural networks (**85% weight**) supported by forensic/stylometric analysis (**15% weight**), protected by short-input `low_confidence` guardrails.
 
 ---
 
-## 🚀 Kurulum ve Çalıştırma / Setup & Running
+## Core Modules & Capabilities
 
-### 1) Backend (FastAPI — `http://127.0.0.1:8000`)
+The Chrome Side Panel provides a bilingual (**TR | EN**) dark-mode interface with **Fast Mode** (quick probability estimate) and **Max Accuracy Mode** (deep neural + forensic analysis) across 6 tabs:
 
-**Windows (PowerShell):**
-```powershell
-cd backend
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-# İsteğe bağlı: modelleri önceden önbelleğe indirmek için / Optional: pre-cache models
-.\.venv\Scripts\python.exe download_models.py
-# Sunucuyu başlat / Start server
-.\.venv\Scripts\python.exe main.py
-```
-*(Alternatif olarak Windows'ta `backend\start_backend.bat` dosyasına çift tıklayabilirsiniz / Or double-click `backend\start_backend.bat`.)*
-
-### 2) Chrome Eklentisi / Chrome Extension (`extension/`)
-
-1. **[TR]** Chrome adres çubuğuna `chrome://extensions` yazın ve sağ üstten **Geliştirici modu**nu açın.  
-   **[EN]** Open `chrome://extensions` in Chrome and enable **Developer mode** (top right).
-2. **[TR]** **Paketlenmemiş öğe yükle** düğmesine tıklayıp bu depodaki `extension/` klasörünü seçin.  
-   **[EN]** Click **Load unpacked** and select the `extension/` folder from this repository.
-3. **[TR]** Eklentiyi araç çubuğuna sabitleyin (📌) ve simgesine tıklayarak sağda **Yan Panel**i açın (`🟢 Backend bağlı`).  
-   **[EN]** Pin the extension (📌) and click its icon to open the **Side Panel** (`🟢 Backend online`).
+| Module | Supported Formats | Primary Neural Engine | Forensic & Visual Evidence |
+| :--- | :--- | :--- | :--- |
+| **📄 Document & Text** | `.pdf`, `.pptx`, `.docx`, `.txt`, `.md`, **`.tex` (LaTeX / Overleaf)**, raw text | **Binoculars** (Cross-Perplexity) + **Fast-DetectGPT** Curvature (`Qwen2.5` Base/Instruct) & Multilingual AI-Text Classifier | **Quoted Forensic Evidence** (page-numbered AI polishing clues, human-authorship counter-evidence, style-shift diagnosis), section heatmap, XML metadata (Gamma/Canva/Tome), embedded image scanning |
+| **🖼️ Image** | `.png`, `.jpg`, `.jpeg`, `.webp` | Pretrained **ViT / CLIP** AI-Image Classifier (resilient to JPEG/WhatsApp compression) | **2D Fast Fourier Transform (FFT)** high-frequency spectrum heatmap, **EXIF / PNG / C2PA** metadata & generator signature scanner |
+| **💻 Multi-Language Code** | `.py`, `.cpp`, `.c`, `.js`, `.ts`, `.java`, `.cs`, `.go`, `.rs`, `.php`, `.rb`, `.html`, `.css`, `.sh`, `.sql`, etc. | **Code-Binoculars** (`Qwen2.5-Coder` Base/Instruct) + **Fast-DetectGPT** Curvature + Top-5 Token Hit Rate | **Line-by-Line Surprisal Heatmap**, Python **AST** analysis, universal stylometry (comment/docstring density, identifier entropy, `snake_case`/`camelCase` style-mixing) |
+| **🎙️ Audio** | `.wav`, `.mp3`, `.ogg`, `.m4a`, `.flac` | **Deepfake-audio-detection-V2** (overlapping 4s windowed peak + mean aggregation) | **Mel-Spectrogram** heatmap, high-frequency cutoff ratio (8–12 kHz neural vocoder roll-off), spectral flatness, ZCR variance |
+| **🎬 Video** | `.mp4`, `.mov`, `.webm`, `.mkv` | CPU-safe keyframe sampling (3–5 frames, downscaled to 512px) via Image Neural Engine + capped 15s Audio Deepfake Engine | Per-frame timestamp & probability breakdown, audio track summary, container metadata check (`Sora`, `Runway`, `Kling`, `Veo`, `Pika`, `Luma`, `HeyGen`, `C2PA`) |
+| **✂️ Screenshot + OCR** | Live Chrome tab region capture | **RapidOCR (ONNX)** -> routed to Image Forensics or Text/Binoculars Engine | Drag-to-select region overlay, editable OCR text confirmation step before analysis |
 
 ---
 
-## 📁 Proje Yapısı / Project Structure
+## Forensic Evidence & Calibration Standards
+
+### 1. Standardized Probability Bands
+Rather than making binary claims, outputs are mapped to three calibrated bands:
+* **`0% – 35%`**: Likely Human-Authored
+* **`35% – 60%`**: Hybrid / AI-Assisted (Uncertain — e.g., human research with AI language polishing)
+* **`60% – 100%`**: Likely AI-Generated
+
+### 2. Quoted Academic & LaTeX Forensics
+For `.pdf`, `.docx`, `.pptx`, and `.tex` (LaTeX/Overleaf) documents, the built-in **Forensic Evidence Engine** strips LaTeX syntax/math environments cleanly and distinguishes between full AI generation and legitimate AI language polishing by reporting:
+* **AI & Polishing Clues:** Exact quotes with page numbers for high-frequency LLM academic phrasing.
+* **Human-Authorship Counter-Evidence:** Natural keyboard typos, duplicate words, revision copy-paste artifacts, and manual bibliography formatting inconsistencies.
+* **Style-Shift Diagnosis:** Compares Abstract/Conclusion scores against Body/Methodology sections to detect localized polishing.
+
+### 3. Data Sufficiency Guardrails
+If an input is too short to evaluate reliably (`< 60` words for text, `< 30` tokens for code, `< 2` seconds for audio), the backend explicitly returns a `low_confidence` warning instead of a misleading percentage.
+
+---
+
+## Project Architecture
 
 ```text
-├── .gitignore
-├── README.md
+multimodal-ai-forensics/
 ├── backend/
-│   ├── main.py                       # FastAPI v2 server & async job endpoints
-│   ├── ocr_engine.py                 # Pure-Python ONNX RapidOCR engine
-│   ├── download_models.py            # Optional Hugging Face model pre-fetcher
-│   ├── requirements.txt
-│   ├── start_backend.bat
+│   ├── main.py                  # FastAPI server (127.0.0.1:8000) & REST endpoints
 │   ├── core/
-│   │   ├── config.py                 # Modes, limits, timeouts & CPU/GPU model pairs
-│   │   ├── model_manager.py          # Single-slot float32/CUDA lazy loader & Dual-LM pass
-│   │   ├── calibration.py            # 85/15 fusion, sigmoid curves & verdict bands
-│   │   ├── forensic_evidence.py      # Quoted AI clichés, human typos & style-shift diagnosis
-│   │   ├── latex_cleaner.py          # Overleaf / LaTeX preamble & math stripper
-│   │   └── i18n.py                   # Bilingual {tr, en} backend payloads
-│   └── analyzers/
-│       ├── text_forensics.py         # Hybrid Dual-LM + RoBERTa + continuous stylometry
-│       ├── document_forensics.py     # PDF / PPTX / DOCX / TEX / MD + embedded images
-│       ├── code_forensics.py         # 20-extension Code-Binoculars + line heatmap
-│       ├── image_forensics.py        # Swin/ViT ensemble + EXIF/C2PA + 2D FFT
-│       ├── audio_forensics.py        # Wav2Vec2 deepfake + Mel-Spectrogram + acoustics
-│       └── video_forensics.py        # OpenCV keyframe seeking + 15s audio + container tags
-└── extension/
-    ├── manifest.json                 # Chrome Extension Manifest V3 (Side Panel)
-    ├── sidepanel.html                # 6-tab responsive dark UI
-    ├── sidepanel.css
-    ├── i18n.js                       # Instant TR | EN dictionary
-    ├── api.js                        # Async job polling & instant cancellation
-    ├── render.js                     # Pure bilingual HTML renderers & heatmaps
-    ├── app.js                        # Tab controllers, 50 MB video guard & state
-    ├── background.js                 # Service worker & tab capture coordinator
-    ├── overlay.js                    # Draggable on-page region selector
-    └── icons/
-```
+│   │   ├── model_manager.py     # Memory-safe lazy loader & sequential RAM/VRAM cleanup
+│   │   ├── calibration.py       # Standardized probability mapping & guardrails
+│   │   ├── forensic_evidence.py # Quoted AI/human clues & style-shift diagnosis
+│   │   └── latex_cleaner.py     # Overleaf / .tex preprocessor
+│   ├── analyzers/               # Text/Doc, Image, Code, Audio, Video, OCR engines
+│   ├── requirements.txt         # Python dependencies
+│   └── test_api.py              # Automated endpoint & calibration verification
+├── extension/                   # Chrome Extension (Manifest V3 Side Panel)
+│   ├── manifest.json
+│   ├── sidepanel.html / .css
+│   ├── app.js / api.js / render.js / i18n.js
+│   ├── background.js / overlay.js
+│   └── icons/
+├── .gitignore
+├── LICENSE
+└── README.md

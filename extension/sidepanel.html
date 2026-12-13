@@ -17,11 +17,31 @@
         <span id="status" class="status offline" title="">
           <span id="statusDot">🔴</span><span id="statusText" class="status-text"></span>
         </span>
+        <button id="btnSettings" class="icon-btn" type="button" data-i18n-title="settingsTip" title="">⚙️</button>
         <div class="lang-toggle" role="group" data-i18n-title="langTip" title="">
           <button id="langTr" data-lang="tr" type="button">TR</button>
           <span class="sep">|</span>
           <button id="langEn" data-lang="en" type="button">EN</button>
         </div>
+      </div>
+    </div>
+
+    <div id="settingsPanel" class="settings-panel" hidden>
+      <div class="row between" style="margin-bottom:7px">
+        <b class="small" data-i18n="settingsTitle"></b>
+        <span id="keyStatusBadge" class="key-status"></span>
+      </div>
+      <label class="small muted" for="geminiKeyInput" data-i18n="geminiKeyLabel"></label>
+      <div class="row gap" style="margin:4px 0 5px">
+        <input id="geminiKeyInput" class="text-input mono" type="password" autocomplete="off" spellcheck="false" data-i18n-placeholder="geminiKeyPlaceholder" />
+        <button id="btnToggleKeyVis" class="btn small-btn ghost" type="button" data-i18n-title="showHideKey">👁️</button>
+      </div>
+      <div class="muted small" style="margin-bottom:8px" data-i18n="geminiKeyHint"></div>
+      <label class="small muted" for="githubTokenInput" data-i18n="githubTokenLabel"></label>
+      <input id="githubTokenInput" class="text-input mono" type="password" autocomplete="off" spellcheck="false" style="margin:4px 0 8px" data-i18n-placeholder="githubTokenPlaceholder" />
+      <div class="row gap">
+        <button id="btnSaveKeys" class="btn primary small-btn" type="button" data-i18n="saveKeys"></button>
+        <button id="btnClearKeys" class="btn ghost small-btn" type="button" data-i18n="clearKeys"></button>
       </div>
     </div>
 
@@ -78,41 +98,57 @@
     <!-- 2. Image Forensics -->
     <section id="tab-image" class="tab-panel"><div class="pane-host" data-source="upload"></div></section>
 
-    <!-- 3. Multi-Language Code Forensics -->
+    <!-- 3. Multi-Language Code & GitHub Repo Forensics -->
     <section id="tab-code" class="tab-panel">
       <div class="card">
-        <div class="row between wrap" style="margin-bottom:8px;gap:8px">
-          <label class="row gap small">
-            <span class="muted" data-i18n="codeLangLabel"></span>
-            <select id="codeLangSelect" class="select">
-              <option value="auto" data-i18n="langAuto">🌐 Otomatik Algıla</option>
-              <option value="python">Python (.py)</option>
-              <option value="cpp">C++ (.cpp / .hpp)</option>
-              <option value="c">C (.c / .h)</option>
-              <option value="javascript">JavaScript (.js)</option>
-              <option value="typescript">TypeScript (.ts)</option>
-              <option value="jsx">JSX (.jsx)</option>
-              <option value="tsx">TSX (.tsx)</option>
-              <option value="java">Java (.java)</option>
-              <option value="csharp">C# (.cs)</option>
-              <option value="go">Go (.go)</option>
-              <option value="rust">Rust (.rs)</option>
-              <option value="php">PHP (.php)</option>
-              <option value="ruby">Ruby (.rb)</option>
-              <option value="html">HTML (.html)</option>
-              <option value="css">CSS (.css)</option>
-              <option value="latex">LaTeX (.tex)</option>
-              <option value="shell">Shell (.sh)</option>
-              <option value="sql">SQL (.sql)</option>
-            </select>
-          </label>
-          <label class="btn small-btn" for="codeFileInput" data-i18n="loadCodeFile"></label>
-          <input id="codeFileInput" type="file" accept=".py,.cpp,.c,.h,.hpp,.js,.ts,.jsx,.tsx,.java,.cs,.go,.rs,.php,.rb,.html,.css,.tex,.sh,.sql,text/plain" hidden />
+        <div class="sub-toggle" role="tablist">
+          <button id="btnSubCodePaste" type="button" class="sub-tab active" data-subtab="paste" data-i18n="subTabCodePaste"></button>
+          <button id="btnSubCodeGithub" type="button" class="sub-tab" data-subtab="github" data-i18n="subTabGithubRepo"></button>
         </div>
-        <textarea id="codeInput" rows="11" spellcheck="false" class="mono" data-i18n-placeholder="codePlaceholder"></textarea>
-        <div class="row gap wrap">
-          <button id="btnAnalyzeCode" class="btn primary" data-i18n="analyzeCode"></button>
-          <button id="btnClearCode" class="btn ghost" data-i18n="clear"></button>
+
+        <div id="codePasteBox">
+          <div class="row between wrap" style="margin-bottom:8px;gap:8px">
+            <label class="row gap small">
+              <span class="muted" data-i18n="codeLangLabel"></span>
+              <select id="codeLangSelect" class="select">
+                <option value="auto" data-i18n="langAuto">🌐 Otomatik Algıla</option>
+                <option value="python">Python (.py)</option>
+                <option value="cpp">C++ (.cpp / .hpp)</option>
+                <option value="c">C (.c / .h)</option>
+                <option value="javascript">JavaScript (.js)</option>
+                <option value="typescript">TypeScript (.ts)</option>
+                <option value="jsx">JSX (.jsx)</option>
+                <option value="tsx">TSX (.tsx)</option>
+                <option value="java">Java (.java)</option>
+                <option value="csharp">C# (.cs)</option>
+                <option value="go">Go (.go)</option>
+                <option value="rust">Rust (.rs)</option>
+                <option value="php">PHP (.php)</option>
+                <option value="ruby">Ruby (.rb)</option>
+                <option value="html">HTML (.html)</option>
+                <option value="css">CSS (.css)</option>
+                <option value="latex">LaTeX (.tex)</option>
+                <option value="shell">Shell (.sh)</option>
+                <option value="sql">SQL (.sql)</option>
+              </select>
+            </label>
+            <label class="btn small-btn" for="codeFileInput" data-i18n="loadCodeFile"></label>
+            <input id="codeFileInput" type="file" accept=".py,.cpp,.c,.h,.hpp,.js,.ts,.jsx,.tsx,.java,.cs,.go,.rs,.php,.rb,.html,.css,.tex,.sh,.sql,text/plain" hidden />
+          </div>
+          <textarea id="codeInput" rows="11" spellcheck="false" class="mono" data-i18n-placeholder="codePlaceholder"></textarea>
+          <div class="row gap wrap">
+            <button id="btnAnalyzeCode" class="btn primary" data-i18n="analyzeCode"></button>
+            <button id="btnClearCode" class="btn ghost" data-i18n="clear"></button>
+          </div>
+        </div>
+
+        <div id="codeGithubBox" hidden>
+          <p class="muted small" style="margin:0 0 8px" data-i18n="githubHint"></p>
+          <input id="githubUrlInput" type="url" class="text-input mono" spellcheck="false" style="margin-bottom:9px" data-i18n-placeholder="githubUrlPlaceholder" />
+          <div class="row gap wrap">
+            <button id="btnAnalyzeGithub" type="button" class="btn primary" data-i18n="githubAnalyzeBtn"></button>
+            <button id="btnClearGithub" type="button" class="btn ghost" data-i18n="clear"></button>
+          </div>
         </div>
       </div>
       <div id="codeProgress"></div>
@@ -152,6 +188,15 @@
           <div id="videoFileName" class="small" style="margin-bottom:6px;font-weight:600"></div>
           <video id="videoPlayer" controls preload="metadata" class="video-preview"></video>
         </div>
+        <div class="vlm-bar" hidden>
+          <label class="vlm-switch-row">
+            <input type="checkbox" class="vlm-toggle-cb" />
+            <span class="vlm-slider"></span>
+            <span class="vlm-lbl" data-i18n="vlmToggleLabel"></span>
+          </label>
+          <div class="vlm-privacy-note" hidden data-i18n="vlmPrivacyBadge"></div>
+          <button type="button" class="vlm-key-btn btn-open-vlm-settings" hidden data-i18n="vlmNeedKeyPrompt"></button>
+        </div>
         <div class="row gap wrap" style="margin-top:10px">
           <button id="btnAnalyzeVideo" class="btn primary" disabled data-i18n="analyzeVideo"></button>
           <button id="btnClearVideo" class="btn ghost" data-i18n="clear"></button>
@@ -185,6 +230,15 @@
       <div class="card preview-card" hidden>
         <img class="preview-img" alt="preview" />
         <div class="muted small preview-meta"></div>
+        <div class="vlm-bar" hidden>
+          <label class="vlm-switch-row">
+            <input type="checkbox" class="vlm-toggle-cb" />
+            <span class="vlm-slider"></span>
+            <span class="vlm-lbl" data-i18n="vlmToggleLabel"></span>
+          </label>
+          <div class="vlm-privacy-note" hidden data-i18n="vlmPrivacyBadge"></div>
+          <button type="button" class="vlm-key-btn btn-open-vlm-settings" hidden data-i18n="vlmNeedKeyPrompt"></button>
+        </div>
         <div class="row gap wrap actions">
           <button class="btn primary btn-analyze" data-i18n="analyzeImage"></button>
           <button class="btn btn-ocr" data-i18n="extractText"></button>
@@ -212,6 +266,7 @@
 
   <script src="i18n.js"></script>
   <script src="api.js"></script>
+  <script src="report_exporter.js"></script>
   <script src="render.js"></script>
   <script src="app.js"></script>
 </body>

@@ -43,6 +43,7 @@ MIN_CODE_TOKENS = 30
 MIN_TEXT_WORDS = 60
 MIN_AUDIO_SECONDS = 2.0
 MIN_IMAGE_SIDE = 48
+LOW_RES_IMAGE_SIDE = 300  # <300px triggers low_resolution guardrail when VLM is OFF
 
 MAX_TEXT_CHARS = 3_000_000
 MAX_UPLOAD_BYTES = 80 * 1024 * 1024
@@ -51,8 +52,15 @@ MAX_IMAGE_BYTES = 40 * 1024 * 1024
 MAX_AUDIO_SECONDS = 30 * 60
 
 VIDEO_KEYFRAMES = {"fast": 3, "max": 5}
+VIDEO_CANDIDATE_FRAMES = 18  # lightweight candidates scored for sharpness, brightness & scene diversity
 VIDEO_MAX_FRAME_SIDE = 512
 VIDEO_AUDIO_MAX_SECONDS = 15.0
+
+VLM_TIMEOUT_SECONDS = 25.0
+VLM_MODELS = ("gemini-2.5-flash", "gemini-flash-latest", "gemini-3.5-flash-lite")
+GITHUB_API_TIMEOUT_SECONDS = 15.0
+GITHUB_MAX_COMMITS = 20
+GITHUB_MAX_SAMPLE_FILES = 2
 
 
 # --------------------------------------------------------------------------------------- neural models

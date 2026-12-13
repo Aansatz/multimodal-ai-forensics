@@ -48,3 +48,12 @@ Thumbs.db
 .vscode/
 .idea/
 *.log
+*.env
+config.json
+*secret*
+*key*.txt
+*token*
+*.pyc
+dist/
+build/
+*.egg-info/

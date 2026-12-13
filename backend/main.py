@@ -13,7 +13,7 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 import psutil
 import uvicorn
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -27,14 +27,14 @@ from analyzers import (
     text_forensics,
     video_forensics,
 )
-from core import config
+from core import config, github_forensics
 from core.i18n import BADGES, MODE_NAMES, STAGES, error_payload
 from core.model_manager import AnalysisTimeoutError, CancelledError, ModelLoadError, manager
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("api")
 
-app = FastAPI(title="AI Forensics & Transparency (Local)", version="2.0.0")
+app = FastAPI(title="AI Forensics & Transparency (Local)", version="2.1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -113,9 +113,16 @@ def _exc_to_http(exc: BaseException) -> tuple[int, dict]:
         for key in (
             "empty_input", "unsupported_file", "invalid_document",
             "invalid_image", "invalid_audio", "invalid_video", "too_large",
+            "invalid_github_url", "github_not_found", "github_rate_limit", "github_unreachable",
         ):
             if msg.startswith(key):
-                return 422 if key == "empty_input" else 400, error_payload(key, msg[:240])
+                status_map = {
+                    "empty_input": 422,
+                    "github_not_found": 404,
+                    "github_rate_limit": 429,
+                    "github_unreachable": 502,
+                }
+                return status_map.get(key, 400), error_payload(key, msg[:240])
         if "mode must be" in msg:
             return 400, error_payload("bad_mode", msg)
     log.exception("Analysis failed")
@@ -169,6 +176,13 @@ class CodeRequest(BaseModel):
     mode: str = config.DEFAULT_MODE
     language: Optional[str] = None
     filename: str = ""
+    async_mode: bool = False
+
+
+class GitHubRequest(BaseModel):
+    repo_url: str
+    github_token: Optional[str] = None
+    mode: str = config.DEFAULT_MODE
     async_mode: bool = False
 
 
@@ -315,17 +329,43 @@ def analyze_code_endpoint(req: CodeRequest):
     )
 
 
+@app.post("/analyze/github")
+def analyze_github_endpoint(
+    req: GitHubRequest,
+    x_github_token: Optional[str] = Header(default=None),
+):
+    m = _norm_mode(req.mode)
+    tok = (req.github_token or x_github_token or "").strip() or None
+    return _execute(
+        "github",
+        m,
+        req.async_mode,
+        lambda job: github_forensics.analyze_github_repo(
+            req.repo_url,
+            github_token=tok,
+            mode=m,
+            progress=job.progress if job else None,
+            cancelled=(lambda: job.cancel_flag) if job else None,
+        ),
+    )
+
+
 @app.post("/analyze/image")
 async def analyze_image_endpoint(
     file: UploadFile = File(...),
     mode: str = Form(config.DEFAULT_MODE),
     async_mode: bool = Form(False),
+    enable_vlm: bool = Form(False),
+    gemini_api_key: Optional[str] = Form(None),
+    lang: str = Form("tr"),
+    x_gemini_api_key: Optional[str] = Header(default=None),
 ):
     m = _norm_mode(mode)
     data = await file.read()
     if len(data) > config.MAX_IMAGE_BYTES:
         raise HTTPException(413, detail=error_payload("too_large"))
     fname = file.filename or "image.png"
+    eff_key = (gemini_api_key or x_gemini_api_key or "").strip() or None
     return await run_in_threadpool(
         _execute,
         "image",
@@ -335,6 +375,9 @@ async def analyze_image_endpoint(
             data,
             filename=fname,
             mode=m,
+            enable_vlm=enable_vlm,
+            gemini_api_key=eff_key,
+            lang=lang,
             progress=job.progress if job else None,
             cancelled=(lambda: job.cancel_flag) if job else None,
         ),
@@ -372,12 +415,17 @@ async def analyze_video_endpoint(
     file: UploadFile = File(...),
     mode: str = Form(config.DEFAULT_MODE),
     async_mode: bool = Form(False),
+    enable_vlm: bool = Form(False),
+    gemini_api_key: Optional[str] = Form(None),
+    lang: str = Form("tr"),
+    x_gemini_api_key: Optional[str] = Header(default=None),
 ):
     m = _norm_mode(mode)
     data = await file.read()
     if len(data) > config.MAX_VIDEO_BYTES:
         raise HTTPException(413, detail=error_payload("video_too_large"))
     fname = file.filename or "video.mp4"
+    eff_key = (gemini_api_key or x_gemini_api_key or "").strip() or None
     return await run_in_threadpool(
         _execute,
         "video",
@@ -387,6 +435,9 @@ async def analyze_video_endpoint(
             data,
             filename=fname,
             mode=m,
+            enable_vlm=enable_vlm,
+            gemini_api_key=eff_key,
+            lang=lang,
             progress=job.progress if job else None,
             cancelled=(lambda: job.cancel_flag) if job else None,
         ),

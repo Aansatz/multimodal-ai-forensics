@@ -27,7 +27,47 @@ function verdictClass(key) {
     hybrid: "unsure",
     insufficient: "unsure",
     ui_screenshot: "unsure",
+    low_resolution: "unsure",
   }[key] || "unsure";
+}
+
+function resTopBarHtml(r, kind) {
+  const badgeCls = r.mode === "fast" ? "fast" : "max";
+  const badgeIco = r.mode === "fast" ? "⚡ " : "🎯 ";
+  const badgeText = pick(r.badge || { tr: "Adli Analiz", en: "Forensic Analysis" });
+  const vlmPill =
+    r.vlm && r.vlm.used
+      ? ` <span class="badge vlm-active">🧠 VLM</span>`
+      : "";
+  return `<div class="res-top-bar">
+    <div><span class="badge ${badgeCls}">${badgeIco}${esc(badgeText)}</span>${vlmPill}</div>
+    <div class="export-btns">
+      <button type="button" class="btn small-btn btn-export-html" data-kind="${esc(kind)}" title="${esc(t("exportReportTip"))}">${esc(t("exportReportBtn"))}</button>
+      <button type="button" class="btn small-btn ghost btn-export-pdf" data-kind="${esc(kind)}" title="${esc(t("exportPdfTip"))}">${esc(t("exportPdfBtn"))}</button>
+    </div>
+  </div>`;
+}
+
+function renderVlmCard(vlm) {
+  if (!vlm) return "";
+  if (vlm.enabled && !vlm.used) {
+    return guardBannerHtml("vlm-err", "vlmErrorTitle", vlm.error_message || vlm.warning);
+  }
+  if (!vlm.used) return "";
+  const anoms = vlm.anomalies || [];
+  const anomHtml = anoms.length
+    ? `<div class="small" style="margin-top:6px"><b>${esc(t("vlmAnomaliesLabel"))}:</b>
+        <ul class="bullets">${anoms.map((a) => `<li>${esc(pick(a))}</li>`).join("")}</ul></div>`
+    : `<div class="muted small" style="margin-top:5px">${esc(t("vlmNoAnomalies"))}</div>`;
+
+  return `<div class="vlm-card">
+    <div class="vlm-card-head">
+      <span>${esc(t("vlmCardTitle"))} (${esc(vlm.model || "Gemini")})</span>
+      <span class="vlm-cat-pill">${esc(pick(vlm.category_label))} • ${vlm.semantic_ai_probability}%</span>
+    </div>
+    <div class="small"><b>${esc(t("vlmSceneLabel"))}:</b> ${esc(pick(vlm.scene_summary))}</div>
+    ${anomHtml}
+  </div>`;
 }
 
 function guardBannerHtml(kind, titleKey, bodyLabel) {
@@ -55,12 +95,17 @@ function gaugeHtml(p, caption, lowConf = false) {
 }
 
 function fusionPillsHtml(r) {
-  if (r.neural_score == null && r.heuristic_score == null) return "";
+  if (r.neural_score == null && r.heuristic_score == null && r.vlm_semantic_score == null) return "";
   const ns = r.neural_score != null ? `${r.neural_score}%` : "—";
   const hs = r.heuristic_score != null ? `${r.heuristic_score}%` : "—";
+  const vlmPill =
+    r.vlm_semantic_score != null
+      ? `<div class="pill-stat"><span>${esc(t("vlmScoreLabel"))}</span><b>${r.vlm_semantic_score}%</b></div>`
+      : "";
   return `<div class="pill-grid">
     <div class="pill-stat"><span>${esc(t("neuralScore"))}</span><b>${esc(ns)}</b></div>
     <div class="pill-stat"><span>${esc(t("heuristicScore"))}</span><b>${esc(hs)}</b></div>
+    ${vlmPill}
   </div>`;
 }
 
@@ -282,7 +327,7 @@ function renderTextResult(r) {
     : "";
 
   return `<div class="res-card">
-    <span class="badge ${badgeCls}">${badgeIco}${esc(pick(r.badge))}</span>
+    ${resTopBarHtml(r, "text")}
     ${topGuardBanner}
     ${docBanner}
     <div class="score-row">
@@ -306,21 +351,34 @@ function renderTextResult(r) {
 
 /* ------------------------------------------------------------------ 2. Image Forensics */
 function renderImageResult(r, originalUrl) {
-  const badgeCls = r.mode === "fast" ? "fast" : "max";
-  const badgeIco = r.mode === "fast" ? "⚡ " : "🎯 ";
   const isUi = Boolean(r.is_screenshot_or_ui);
-  const vcls = isUi ? "unsure" : verdictClass(r.verdict?.key);
-  const p = isUi ? null : (r.ai_probability ?? r.ai_signal_score);
-  const uiBanner =
-    isUi || r.screenshot_warning
-      ? guardBannerHtml(
-          "ui",
-          "uiGuardTitle",
-          r.screenshot_warning || (r.warnings && r.warnings[0] && r.warnings[0].label)
-        )
-      : r.low_confidence && r.warnings && r.warnings.length
-        ? guardBannerHtml("warn", "inputGuardTitle", r.warnings[0].label)
-        : "";
+  const vlmUsed = Boolean(r.vlm && r.vlm.used);
+  const isLowResUncertain = Boolean(r.low_resolution && !vlmUsed && r.low_confidence);
+  const vcls = isUi || isLowResUncertain ? "unsure" : verdictClass(r.verdict?.key);
+  const p = isUi || isLowResUncertain ? null : (r.ai_probability ?? r.ai_signal_score);
+
+  let topBanner = "";
+  if (isUi || r.screenshot_warning) {
+    topBanner = guardBannerHtml(
+      "ui",
+      "uiGuardTitle",
+      r.screenshot_warning || (r.warnings && r.warnings[0] && r.warnings[0].label)
+    );
+  } else if (r.low_resolution_warning) {
+    topBanner = guardBannerHtml("warn", "lowResGuardTitle", r.low_resolution_warning);
+  } else if (r.low_confidence && r.warnings && r.warnings.length) {
+    topBanner = guardBannerHtml("warn", "inputGuardTitle", r.warnings[0].label);
+  }
+
+  const cropPill =
+    r.letterbox_crop && r.letterbox_crop.cropped
+      ? `<div><span class="latex-pill">${esc(
+          t("letterboxBadge", {
+            w: r.letterbox_crop.cropped_size[0],
+            h: r.letterbox_crop.cropped_size[1],
+          })
+        )}</span></div>`
+      : "";
 
   const sigs =
     r.metadata && r.metadata.ai_signatures && r.metadata.ai_signatures.length
@@ -339,12 +397,18 @@ function renderImageResult(r, originalUrl) {
         )
       : `<span class="muted">${esc(t("none"))}</span>`;
 
+  const elaRow = r.ela
+    ? `<dt>${esc(t("elaLabel"))}</dt><dd>${r.ela.ela_mean} / ${r.ela.regional_contrast}×</dd>`
+    : "";
+
   return `<div class="res-card">
-    <span class="badge ${badgeCls}">${badgeIco}${esc(pick(r.badge || { tr: "Görsel Analizi", en: "Image Analysis" }))}</span>
+    ${resTopBarHtml(r, "image")}
     <p class="res-title">🖼️ ${esc(t("imageForensics"))}</p>
-    ${uiBanner}
+    ${renderVlmCard(r.vlm)}
+    ${topBanner}
+    ${cropPill}
     <div class="score-row">
-      ${gaugeHtml(p, t("aiProbability"), r.low_confidence || isUi)}
+      ${gaugeHtml(p, t("aiProbability"), r.low_confidence || isUi || isLowResUncertain)}
       <div>
         <div class="verdict ${vcls}">${esc(pick(r.verdict?.label))}</div>
         <div class="muted small">${r.image.width}×${r.image.height} • ${esc(r.image.format || "?")} • ${(r.image.size_bytes / 1024).toFixed(0)} KB</div>
@@ -358,6 +422,7 @@ function renderImageResult(r, originalUrl) {
     <dl class="kv">
       <dt>${esc(t("hfRatio"))}</dt><dd>${r.fft.hf_energy_percent}%</dd>
       <dt>${esc(t("spikes"))}</dt><dd>${r.fft.spectral_spikes}</dd>
+      ${elaRow}
       <dt>${esc(t("cameraMeta"))}</dt><dd>${cam}</dd>
     </dl>
     <div class="small"><b>${esc(t("aiSignatures"))}:</b><br>${sigs}</div>
@@ -405,7 +470,7 @@ function renderCodeResult(r) {
     : "—";
 
   return `<div class="res-card">
-    <span class="badge ${badgeCls}">${badgeIco}${esc(pick(r.badge))}</span>
+    ${resTopBarHtml(r, "code")}
     <p class="res-title">💻 ${esc(t("codeForensicsTitle"))}</p>
     <div class="score-row">
       ${gaugeHtml(p, t("aiProbability"), r.low_confidence)}
@@ -439,6 +504,73 @@ function renderCodeResult(r) {
   </div>`;
 }
 
+function renderGitHubResult(r) {
+  const vcls = verdictClass(r.verdict?.key);
+  const repo = r.repo || {};
+  const cm = r.commit_metrics || {};
+  const cn = r.code_neural_score != null ? `${r.code_neural_score}%` : "—";
+  const cp = r.process_forensic_score != null ? `${r.process_forensic_score}%` : "—";
+
+  const susp = r.suspicious_commits || [];
+  const suspHtml = susp.length
+    ? `<div class="gh-commit-list">${susp
+        .map(
+          (sc) => `<div class="gh-commit">
+            <div class="row between">
+              <code style="font-weight:700">${esc(sc.sha)}</code>
+              <span class="page-badge">+${sc.additions} / -${sc.deletions}</span>
+            </div>
+            <div style="font-weight:600;margin:3px 0">${esc(sc.message)}</div>
+            <ul class="bullets" style="margin-top:3px">${(sc.reasons || []).map((x) => `<li>${esc(pick(x))}</li>`).join("")}</ul>
+          </div>`
+        )
+        .join("")}</div>`
+    : `<div class="muted small" style="margin-top:4px">${esc(t("noSuspiciousCommits"))}</div>`;
+
+  const files = r.analyzed_files || [];
+  const filesHtml = files.length
+    ? `<hr>
+      <div class="small"><b>${esc(t("sampledRepoFilesTitle"))} (${files.length})</b></div>
+      <div class="gh-commit-list">${files
+        .map(
+          (af) => `<div class="chunk" style="border-left-color:${chunkColor(af.ai_probability)}">
+            <div class="ch-head"><span class="mono">${esc(af.path)}</span><span style="color:${probColor(af.ai_probability)}">${af.ai_probability}%</span></div>
+            <div class="muted small">${esc(af.language)} • ${af.lines_of_code} LOC • Binoculars: ${af.binoculars_ratio ?? "—"}</div>
+          </div>`
+        )
+        .join("")}</div>`
+    : "";
+
+  return `<div class="res-card">
+    ${resTopBarHtml(r, "github")}
+    <p class="res-title">🐙 ${esc(t("githubForensicsTitle"))}</p>
+    <div class="score-row">
+      ${gaugeHtml(r.ai_probability, t("aiProbability"), r.low_confidence)}
+      <div>
+        <div class="verdict ${vcls}">${esc(pick(r.verdict?.label))}</div>
+        <div class="small" style="font-weight:700">${esc(repo.full_name || "")}</div>
+        <div class="muted small">${esc(repo.primary_language || "—")} • ⭐ ${repo.stars ?? 0} • ${esc(fmtDuration(r.elapsed_seconds))}</div>
+      </div>
+    </div>
+    <div class="pill-grid">
+      <div class="pill-stat"><span>${esc(t("codeNeuralPill"))}</span><b>${esc(cn)}</b></div>
+      <div class="pill-stat"><span>${esc(t("commitProcessPill"))}</span><b>${esc(cp)}</b></div>
+    </div>
+    <dl class="kv">
+      <dt>${esc(t("commitsAnalyzedLabel"))}</dt><dd>${cm.commits_fetched ?? 0}</dd>
+      <dt>${esc(t("addDelLabel"))}</dt><dd>+${cm.total_additions ?? 0} / -${cm.total_deletions ?? 0}</dd>
+      <dt>${esc(t("singleShotLabel"))}</dt><dd>${cm.single_shot_dumps ?? 0}</dd>
+      <dt>${esc(t("velocityBurstsLabel"))}</dt><dd>${cm.velocity_bursts ?? 0}</dd>
+    </dl>
+    <div class="small" style="margin-top:8px"><b>${esc(t("suspiciousCommitsTitle"))} (${susp.length}):</b>${suspHtml}</div>
+    ${filesHtml}
+    <div class="small" style="margin-top:8px"><b>${esc(t("reasons"))}:</b>
+      <ul class="bullets">${(r.reasons || []).map((x) => `<li>${esc(pick(x))}</li>`).join("")}</ul></div>
+    ${warningsHtml(r.warnings)}
+    <p class="disclaimer">${esc(t("disclaimer"))}</p>
+  </div>`;
+}
+
 /* ------------------------------------------------------------------ 4. Audio Deepfake Forensics */
 function renderAudioResult(r) {
   const badgeCls = r.mode === "fast" ? "fast" : "max";
@@ -461,7 +593,7 @@ function renderAudioResult(r) {
       : "";
 
   return `<div class="res-card">
-    <span class="badge ${badgeCls}">${badgeIco}${esc(pick(r.badge))}</span>
+    ${resTopBarHtml(r, "audio")}
     <p class="res-title">🎙️ ${esc(t("melTitle"))}</p>
     <div class="score-row">
       ${gaugeHtml(r.ai_probability, t("aiProbability"), r.low_confidence)}
@@ -501,14 +633,20 @@ function renderVideoResult(r) {
     : `<span class="muted">${esc(t("noVideoSigs"))}</span>`;
 
   const audPillVal = aud.available && aud.ai_probability != null ? `${aud.ai_probability}%` : "—";
+  const vlmPillHtml =
+    r.vlm_semantic_score != null
+      ? `<div class="pill-stat"><span>${esc(t("vlmScoreLabel"))}</span><b>${r.vlm_semantic_score}%</b></div>`
+      : "";
   const signalPills = `<div class="pill-grid">
     <div class="pill-stat"><span>${esc(t("visualSignalLabel"))}</span><b>${r.visual_ai_probability ?? "—"}%</b></div>
     <div class="pill-stat"><span>${esc(t("audioSignalLabel"))}</span><b>${esc(audPillVal)}</b></div>
+    ${vlmPillHtml}
   </div>`;
 
   const framesHtml = (r.frames || [])
     .map((fr) => {
       const fvcls = verdictClass(fr.verdict?.key);
+      const sharpTxt = fr.sharpness_score != null ? `${t("sharpnessLabel")}: ${fr.sharpness_score}` : "";
       return `<div class="emb-item">
         <div class="emb-imgs">
           <img src="data:image/jpeg;base64,${fr.thumbnail_jpeg_base64}" alt="keyframe" />
@@ -519,6 +657,7 @@ function renderVideoResult(r) {
           <b style="color:${probColor(fr.ai_probability)}">${fr.ai_probability}%</b>
         </div>
         <div class="small ${fvcls}" style="margin-top:3px">${esc(pick(fr.verdict?.label))}</div>
+        ${sharpTxt ? `<div class="muted small" style="font-size:10.5px">${esc(sharpTxt)}</div>` : ""}
       </div>`;
     })
     .join("");
@@ -537,9 +676,16 @@ function renderVideoResult(r) {
         <div class="muted small">${esc(t("videoNoAudioMsg"))}</div>
       </div>`;
 
+  const smartBadge =
+    r.selection_method === "sharpness_and_scene_diversity"
+      ? `<div><span class="latex-pill">${esc(t("smartKeyframesBadge"))}</span></div>`
+      : "";
+
   return `<div class="res-card">
-    <span class="badge ${badgeCls}">${badgeIco}${esc(pick(r.badge))}</span>
+    ${resTopBarHtml(r, "video")}
     <p class="res-title">🎬 ${esc(t("videoForensicsTitle"))}</p>
+    ${renderVlmCard(r.vlm)}
+    ${smartBadge}
     <div class="score-row">
       ${gaugeHtml(r.ai_probability, t("aiProbability"), r.low_confidence)}
       <div>

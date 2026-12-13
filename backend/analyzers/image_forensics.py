@@ -26,7 +26,7 @@ from PIL import ExifTags, Image, ImageOps
 
 import time
 
-from core import calibration, config
+from core import calibration, config, vlm_analyzer
 from core.i18n import BADGES, MODE_NAMES, L, warning_payload
 from core.model_manager import CancelledError, check_deadline, manager
 
@@ -71,6 +71,144 @@ SCREENSHOT_UI_VERDICT = {
     ),
 }
 
+LOW_RES_VERDICT = {
+    "key": "low_resolution",
+    "label": L(
+        "Düşük Çözünürlük – Piksel Analizi Belirsiz",
+        "Low Resolution – Pixel Analysis Uncertain",
+    ),
+}
+
+
+def build_low_res_warning(w: int, h: int) -> dict:
+    return L(
+        f"Düşük Çözünürlük Tespit Edildi ({w}×{h}) — Piksel tabanlı AI tespiti 300px altındaki sıkıştırılmış görsellerde güvenilir değildir. Orijinal görseli yükleyin veya 'Anlamsal Derin Analiz (VLM)' katmanını açın.",
+        f"Low Resolution Detected ({w}×{h}) — Pixel-based AI detection is unreliable on compressed images under 300px. Upload the original image or enable 'Semantic Deep Analysis (VLM)'.",
+    )
+
+
+def crop_letterbox_bars(rgb_img: Image.Image) -> Tuple[Image.Image, dict]:
+    """Detect and auto-crop uniform black/dark letterbox or pillarbox bars (>10% of frame)
+    common in mobile/web video-player screenshots, while leaving pure dark-mode UI tables untouched.
+    """
+    arr = np.asarray(rgb_img, dtype=np.uint8)
+    h, w = arr.shape[:2]
+    info_none = {
+        "cropped": False,
+        "original_size": [w, h],
+        "cropped_size": [w, h],
+        "box": [0, 0, w, h],
+        "removed_ratio": 0.0,
+    }
+    if min(w, h) < 96:
+        return rgb_img, info_none
+
+    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY).astype(np.float32)
+
+    def _is_dark_bar_line(vals: np.ndarray) -> bool:
+        # Uniform dark/black border line (allows <=2% tiny status/watermark pixels via p95-p05)
+        if float(vals.mean()) > 24.0:
+            return False
+        p05, p95 = np.percentile(vals, [5.0, 95.0])
+        if float(p95 - p05) > 18.0:
+            return False
+        # Do not eat rows/cols containing crisp UI text or bright borders
+        if float((vals > 95.0).mean()) > 0.015:
+            return False
+        return True
+
+    top = 0
+    while top < int(h * 0.38) and _is_dark_bar_line(gray[top, :]):
+        top += 1
+    bottom = h
+    while (h - bottom) < int(h * 0.38) and bottom > top + 48 and _is_dark_bar_line(gray[bottom - 1, :]):
+        bottom -= 1
+
+    sub_gray = gray[top:bottom, :]
+    left = 0
+    while left < int(w * 0.38) and _is_dark_bar_line(sub_gray[:, left]):
+        left += 1
+    right = w
+    while (w - right) < int(w * 0.38) and right > left + 48 and _is_dark_bar_line(sub_gray[:, right - 1]):
+        right -= 1
+
+    v_bar_ratio = (top + (h - bottom)) / float(max(1, h))
+    h_bar_ratio = (left + (w - right)) / float(max(1, w))
+    if v_bar_ratio < 0.10:
+        top, bottom = 0, h
+        v_bar_ratio = 0.0
+    if h_bar_ratio < 0.10:
+        left, right = 0, w
+        h_bar_ratio = 0.0
+
+    if v_bar_ratio == 0.0 and h_bar_ratio == 0.0:
+        return rgb_img, info_none
+
+    cw, ch = right - left, bottom - top
+    if cw < max(48, int(w * 0.35)) or ch < max(48, int(h * 0.35)):
+        return rgb_img, info_none
+
+    # Verify interior is genuinely a distinct brighter/textured scene (not a dark-mode canvas!)
+    interior = gray[top:bottom, left:right]
+    int_mean = float(interior.mean())
+    int_std = float(interior.std())
+    if int_mean < 34.0 and int_std < 26.0:
+        return rgb_img, info_none
+
+    cropped_im = rgb_img.crop((left, top, right, bottom))
+    removed_ratio = round(1.0 - (cw * ch) / float(max(1, w * h)), 4)
+    return cropped_im, {
+        "cropped": True,
+        "original_size": [w, h],
+        "cropped_size": [cw, ch],
+        "box": [int(left), int(top), int(right), int(bottom)],
+        "removed_ratio": removed_ratio,
+    }
+
+
+def _ela_analysis(rgb_img: Image.Image, quality: int = 90) -> dict:
+    """Pure Pillow/NumPy JPEG Error Level Analysis (ELA) for composited meme splicing & heavy recompression."""
+    buf = io.BytesIO()
+    rgb_img.save(buf, format="JPEG", quality=quality)
+    buf.seek(0)
+    recomp = Image.open(buf).convert("RGB")
+
+    a = np.asarray(rgb_img, dtype=np.float32)
+    b = np.asarray(recomp, dtype=np.float32)
+    diff = np.abs(a - b).mean(axis=-1)  # per-pixel mean RGB residual [0..255]
+
+    ela_mean = float(diff.mean())
+    ela_p95 = float(np.percentile(diff, 95.0))
+
+    h, w = diff.shape
+    bh, bw = max(1, h // 16), max(1, w // 16)
+    if bh >= 3 and bw >= 3:
+        trimmed = diff[: bh * 16, : bw * 16].reshape(bh, 16, bw, 16).mean(axis=(1, 3))
+        med = float(np.median(trimmed))
+        mad = float(np.median(np.abs(trimmed - med))) + 1e-3
+        max_blk = float(trimmed.max())
+        p90_blk = float(np.percentile(trimmed, 90.0))
+        regional_contrast = max_blk / max(0.75, med)
+        outliers = (trimmed > (med + 3.5 * mad)) & (trimmed > 8.5)
+        outlier_ratio = float(outliers.mean())
+    else:
+        regional_contrast = 1.0
+        outlier_ratio = 0.0
+        p90_blk = ela_mean
+
+    # Pasted/composited meme overlay: localized high-residual blocks against smoother/recompressed background
+    splicing_suspect = bool(regional_contrast >= 4.2 and outlier_ratio >= 0.03 and ela_p95 >= 11.0)
+    heavy_recompression = bool(ela_mean >= 7.5 or p90_blk >= 12.5)
+
+    return {
+        "ela_mean": round(ela_mean, 3),
+        "ela_p95": round(ela_p95, 3),
+        "regional_contrast": round(regional_contrast, 3),
+        "outlier_block_ratio": round(outlier_ratio, 4),
+        "splicing_suspect": splicing_suspect,
+        "heavy_recompression": heavy_recompression,
+    }
+
 
 def detect_screenshot_or_ui(
     rgb_img: Image.Image,
@@ -78,12 +216,17 @@ def detect_screenshot_or_ui(
     meta: dict,
     signatures: List[dict],
 ) -> Tuple[bool, dict]:
-    """Pure OpenCV/NumPy detector for flat digital UI / web / table / IDE screenshots."""
+    """Pure OpenCV/NumPy detector distinguishing pure software/table/chat UI screenshots
+    from video-frame or photographic screenshots (which contain rich central scene texture).
+    """
     if meta.get("camera_detected") or signatures:
         return False, {
             "is_screenshot_or_ui": False,
+            "contains_photographic_scene": True,
             "flat_pixel_ratio": 0.0,
+            "center_flat_pixel_ratio": 0.0,
             "top8_palette_share": 0.0,
+            "center_top8_palette_share": 0.0,
             "axis_aligned_edge_ratio": 0.0,
             "sharp_edge_ratio": 0.0,
             "grid_line_count": 0,
@@ -108,10 +251,21 @@ def detect_screenshot_or_ui(
     flat_mask = local_range <= 2
     flat_ratio = float(flat_mask.mean())
 
-    # 2) Quantized 32x32x32 RGB color palette concentration (UI themes use a handful of solid colors)
+    # Central 65% region check: video-frame / photo screenshots have natural texture & rich color variance
+    # in the center even if player chrome / progress bars / captions appear near the outer edges!
+    cy0, cy1 = int(sh * 0.175), max(int(sh * 0.175) + 16, int(sh * 0.825))
+    cx0, cx1 = int(sw * 0.175), max(int(sw * 0.175) + 16, int(sw * 0.825))
+    center_flat_ratio = float(flat_mask[cy0:cy1, cx0:cx1].mean())
+
+    # 2) Quantized 32x32x32 RGB color palette concentration (global + central 65%)
     q = (arr[:, :, 0].astype(np.int32) >> 3) * 1024 + (arr[:, :, 1].astype(np.int32) >> 3) * 32 + (arr[:, :, 2].astype(np.int32) >> 3)
     counts = np.bincount(q.ravel(), minlength=32768)
     top8_share = float(np.sort(counts)[-8:].sum()) / float(max(1, sh * sw))
+
+    cq = q[cy0:cy1, cx0:cx1]
+    ccounts = np.bincount(cq.ravel(), minlength=32768)
+    center_top8_share = float(np.sort(ccounts)[-8:].sum()) / float(max(1, cq.size))
+    contains_photo_scene = bool(center_flat_ratio < 0.36 or center_top8_share < 0.50)
 
     # 3) Sobel axis-aligned sharp line & text-edge density
     gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
@@ -166,10 +320,14 @@ def detect_screenshot_or_ui(
     if screen_like_meta:
         ui_points += 1
 
-    # Require BOTH substantial flat UI surface AND crisp digital edges/lines so blank canvases or smooth gradients don't trigger
+    # Pure UI screenshot requires flat uniform theme surfaces BOTH globally AND across the central region
+    # (so video-frame or photo screenshots with rich interior scenes are NEVER falsely blocked as pure UI!)
     is_ui = bool(
-        flat_ratio >= 0.44
+        (not contains_photo_scene)
+        and flat_ratio >= 0.44
+        and center_flat_ratio >= 0.40
         and top8_share >= 0.56
+        and center_top8_share >= 0.52
         and sharp_edge_ratio >= 0.008
         and crisp_ui_edges >= 0.006
         and ui_points >= 6
@@ -177,9 +335,12 @@ def detect_screenshot_or_ui(
 
     return is_ui, {
         "is_screenshot_or_ui": is_ui,
+        "contains_photographic_scene": contains_photo_scene,
         "ui_score_points": ui_points,
         "flat_pixel_ratio": round(flat_ratio, 4),
+        "center_flat_pixel_ratio": round(center_flat_ratio, 4),
         "top8_palette_share": round(top8_share, 4),
+        "center_top8_palette_share": round(center_top8_share, 4),
         "axis_aligned_edge_ratio": round(axis_ratio, 4),
         "sharp_edge_ratio": round(sharp_edge_ratio, 4),
         "crisp_ui_edge_ratio": round(crisp_ui_edges, 4),
@@ -414,6 +575,9 @@ def analyze_image(
     data: bytes,
     filename: str = "",
     mode: str = config.DEFAULT_MODE,
+    enable_vlm: bool = False,
+    gemini_api_key: Optional[str] = None,
+    lang: str = "tr",
     progress: Optional[ProgressCb] = None,
     cancelled: Optional[CancelCb] = None,
     release_after: bool = True,
@@ -425,19 +589,36 @@ def analyze_image(
     except Exception as exc:
         raise ValueError(f"invalid_image: {exc}") from exc
 
-    rgb = ImageOps.exif_transpose(img).convert("RGB")
-    low_conf = min(rgb.width, rgb.height) < config.MIN_IMAGE_SIDE
-
+    full_rgb = ImageOps.exif_transpose(img).convert("RGB")
     meta, texts = _collect_metadata(img, data)
     signatures = _find_signatures(texts)
-    is_ui_screenshot, ui_metrics = detect_screenshot_or_ui(rgb, img.format, meta, signatures)
-    fft, spectrum_b64 = _fft_analysis(img)
+
+    # 1) Auto-crop uniform black/dark letterbox bars (>10% border) before ViT/FFT/UI analysis
+    work_rgb, letterbox_info = crop_letterbox_bars(full_rgb)
+    cw, ch = work_rgb.width, work_rgb.height
+    tiny_image = min(cw, ch) < config.MIN_IMAGE_SIDE
+    low_res = min(cw, ch) < config.LOW_RES_IMAGE_SIDE
+    low_conf = tiny_image
+
+    # 2) Pure-UI vs. Photographic/Video-Frame Screenshot Check + 2D FFT + ELA
+    local_is_ui, ui_metrics = detect_screenshot_or_ui(work_rgb, img.format, meta, signatures)
+    is_ui_screenshot = local_is_ui
+    fft, spectrum_b64 = _fft_analysis(work_rgb)
+    ela = _ela_analysis(work_rgb)
 
     # Supporting forensic score (15% weight)
     forensic_score = 45.0
     reasons: List[dict] = []
+    warnings: List[dict] = []
     strong = [s for s in signatures if s["strong"]]
     weak = [s for s in signatures if not s["strong"]]
+
+    if letterbox_info["cropped"]:
+        warnings.append(warning_payload("letterbox_cropped"))
+        reasons.append(L(
+            f"Video/ekran kenar bantları otomatik kırpıldı ({full_rgb.width}×{full_rgb.height} → iç sahne {cw}×{ch}).",
+            f"Letterbox borders auto-cropped ({full_rgb.width}×{full_rgb.height} → interior scene {cw}×{ch}).",
+        ))
 
     if strong:
         forensic_score = 96.0
@@ -461,29 +642,47 @@ def analyze_image(
             f"Kamera EXIF verisi mevcut ({cam}); gerçek fotoğraf lehine destekleyici sinyal.",
             f"Camera EXIF metadata present ({cam}); supporting signal for a real photograph.",
         ))
-    elif is_ui_screenshot:
+    elif local_is_ui:
         forensic_score = 32.0
         reasons.append(L(
-            f"Düz renkli dijital arayüz/tablo dokusu algılandı (düz piksel oranı %{ui_metrics['flat_pixel_ratio'] * 100:.1f}, "
+            f"Düz renkli dijital arayüz/tablo dokusu algılandı (merkez düz piksel oranı %{ui_metrics['center_flat_pixel_ratio'] * 100:.1f}, "
             f"eksen hizalı keskin çizgi oranı %{ui_metrics['axis_aligned_edge_ratio'] * 100:.1f}, {ui_metrics['grid_line_count']} ızgara çizgisi).",
-            f"Flat digital UI/table geometry detected (flat-color ratio {ui_metrics['flat_pixel_ratio'] * 100:.1f}%, "
+            f"Flat digital UI/table geometry detected (central flat-color ratio {ui_metrics['center_flat_pixel_ratio'] * 100:.1f}%, "
             f"axis-aligned sharp edge ratio {ui_metrics['axis_aligned_edge_ratio'] * 100:.1f}%, {ui_metrics['grid_line_count']} grid lines).",
         ))
     elif not meta["has_exif"] and not signatures:
         reasons.append(L(
-            "EXIF metaverisi yok (WhatsApp/sosyal medya sıkıştırması metaveriyi siler; nöral sınıflandırıcı birincil sinyal olarak kullanıldı).",
-            "No EXIF metadata (WhatsApp/social media strips metadata; neural classifier used as primary signal).",
+            "EXIF metaverisi yok (WhatsApp/sosyal medya veya video ekran görüntüsü metaveriyi içermez; görsel sınıflandırıcı kullanıldı).",
+            "No EXIF metadata (WhatsApp/social media or video-frame capture lacks camera EXIF; visual classifier used).",
+        ))
+
+    # ELA (Error Level Analysis) splicing / compression signals
+    if ela["splicing_suspect"] and not local_is_ui:
+        forensic_score += 14.0
+        reasons.append(L(
+            f"JPEG ELA (Hata Seviyesi Analizi) bölgesel sıkıştırma uyumsuzluğu saptadı (kontrast {ela['regional_contrast']:.1f}×, p95={ela['ela_p95']:.1f}); montaj/meme katmanı izi olabilir.",
+            f"JPEG ELA (Error Level Analysis) detected regional compression disparity (contrast {ela['regional_contrast']:.1f}×, p95={ela['ela_p95']:.1f}); possible pasted/composited meme region.",
+        ))
+    elif ela["heavy_recompression"]:
+        reasons.append(L(
+            f"JPEG ELA yoğun yeniden sıkıştırma izi (ort. ELA {ela['ela_mean']:.2f}, bölgesel kontrast {ela['regional_contrast']:.2f}×).",
+            f"JPEG ELA indicates heavy re-compression (mean ELA {ela['ela_mean']:.2f}, regional contrast {ela['regional_contrast']:.2f}×).",
+        ))
+    else:
+        reasons.append(L(
+            f"JPEG ELA hata seviyesi dengeli (ort. {ela['ela_mean']:.2f}, bölgesel kontrast {ela['regional_contrast']:.2f}×).",
+            f"JPEG ELA error level is uniform (mean {ela['ela_mean']:.2f}, regional contrast {ela['regional_contrast']:.2f}×).",
         ))
 
     spikes = fft["spectral_spikes"]
     hf = fft["hf_energy_ratio"]
-    if spikes >= 12 and not is_ui_screenshot:
+    if spikes >= 12 and not local_is_ui:
         forensic_score += 10.0
         reasons.append(L(
             f"2B FFT yüksek frekans bandında {spikes} izole spektral tepe saptandı.",
             f"2D FFT detected {spikes} isolated spectral peaks in the high-frequency band.",
         ))
-    if hf < 0.0005 and not is_ui_screenshot:
+    if hf < 0.0005 and not local_is_ui:
         forensic_score += 6.0
     reasons.append(L(
         f"2B FFT yüksek frekans enerji oranı: %{fft['hf_energy_percent']}.",
@@ -491,13 +690,12 @@ def analyze_image(
     ))
     forensic_score = round(max(0.0, min(100.0, forensic_score)), 1)
 
-    eff_cls_mode = "fast" if is_ui_screenshot else mode
+    eff_cls_mode = "fast" if local_is_ui else mode
     neural_pct, model_details = _classify_image_neural(
-        rgb, mode=eff_cls_mode, progress=progress, cancelled=cancelled, release_after=release_after
+        work_rgb, mode=eff_cls_mode, progress=progress, cancelled=cancelled, release_after=release_after
     )
 
-    warnings: List[dict] = []
-    if low_conf:
+    if tiny_image:
         warnings.append(warning_payload("low_confidence_image"))
 
     raw_neural_pct = neural_pct
@@ -506,38 +704,111 @@ def analyze_image(
         if strong:
             raw_fused = round(max(raw_fused, 90.0), 1)
         mdl_summary = ", ".join(f"{m['model'].split('/')[-1]}: %{m['ai_probability']}" for m in model_details)
-        if is_ui_screenshot:
-            # Dampen/cap software screenshot score to informational/uncertain band (never red High AI!)
-            fused_pct = round(min(42.0, 28.0 + 0.14 * raw_fused), 1)
-            reasons.insert(0, SCREENSHOT_UI_WARNING)
-            reasons.insert(
-                1,
-                L(
-                    f"Ham fotoğraf sınıflandırıcı çıktısı (%{raw_neural_pct}) dijital arayüz/ızgara kenarları nedeniyle yanlış pozitif eğilimlidir ve belirsiz banda çekilmiştir (%{fused_pct}).",
-                    f"Raw photo-classifier output ({raw_neural_pct}%) is prone to false positives on digital UI/grid edges and was dampened to the uncertain band ({fused_pct}%).",
-                ),
-            )
-        else:
-            fused_pct = raw_fused
-            reasons.insert(
-                0,
-                L(
-                    f"Nöral görsel sınıflandırıcı ({mdl_summary}) → %{neural_pct} AI olasılığı "
-                    f"(%85 Nöral + %15 Adli = %{fused_pct}).",
-                    f"Neural image classifier ({mdl_summary}) → {neural_pct}% AI probability "
-                    f"(85% Neural + 15% Forensics = {fused_pct}%).",
-                ),
-            )
     else:
         warnings.append(warning_payload("classifier_unavailable"))
-        fused_pct = forensic_score
+        raw_fused = forensic_score
+        mdl_summary = "unavailable"
 
-    if is_ui_screenshot:
-        low_conf = True
-        warnings.insert(0, {"key": "ui_screenshot", "label": SCREENSHOT_UI_WARNING})
-        verdict = SCREENSHOT_UI_VERDICT
+    # 3) Optional Hybrid VLM Semantic Deep Analysis Layer
+    vlm_report: Optional[dict] = None
+    vlm_overrode_guardrail = False
+    if enable_vlm:
+        if progress:
+            progress(1, 2, "vlm_semantic")
+        vlm_report = vlm_analyzer.analyze_image_with_vlm(
+            work_rgb,
+            api_key=gemini_api_key,
+            lang=lang,
+            context_hint="image",
+        )
+        if not vlm_report.get("used") and vlm_report.get("warning_payload"):
+            warnings.insert(0, vlm_report["warning_payload"])
+
+    vlm_used = bool(vlm_report and vlm_report.get("used"))
+    low_res_warn = build_low_res_warning(cw, ch) if low_res else None
+
+    if vlm_used and vlm_report is not None:
+        sem_pct = vlm_report["semantic_ai_probability"]
+        vlm_cat = vlm_report["category"]
+        fused_pct, override_block = vlm_analyzer.fuse_vlm_with_local_image(
+            raw_fused,
+            vlm_report,
+            low_resolution=low_res,
+            letterbox_cropped=letterbox_info["cropped"],
+            high_compression_or_ela=(ela["splicing_suspect"] or ela["heavy_recompression"]),
+            local_is_ui=local_is_ui,
+        )
+        if strong:
+            fused_pct = round(max(fused_pct, 90.0), 1)
+
+        if vlm_cat == "digital_ui_screenshot" and not low_res:
+            is_ui_screenshot = True
+            low_conf = True
+            verdict = SCREENSHOT_UI_VERDICT
+        else:
+            # CRITICAL RULE: When VLM succeeds (especially on <300px images or AI/video/meme scenes),
+            # NEVER let low_resolution or local UI heuristics downgrade the verdict to Uncertain!
+            if is_ui_screenshot or low_res or override_block:
+                vlm_overrode_guardrail = bool(is_ui_screenshot or low_res)
+            is_ui_screenshot = False
+            low_conf = False
+            verdict = calibration.standardized_verdict(fused_pct, low_confidence=False)
+
+        reasons.insert(
+            0,
+            L(
+                f"Anlamsal Derin Analiz ({vlm_report['model']}) → %{sem_pct} anlamsal AI/manipülasyon olasılığı "
+                f"({vlm_report['category_label']['tr']}; yerel piksel sinyali %{raw_fused} ile birleştirildi → %{fused_pct}).",
+                f"Semantic Deep Analysis ({vlm_report['model']}) → {sem_pct}% semantic AI/manipulation probability "
+                f"({vlm_report['category_label']['en']}; fused with local pixel signal {raw_fused}% → {fused_pct}%).",
+            ),
+        )
+        for anom in reversed(vlm_report.get("anomalies", [])[:4]):
+            reasons.insert(1, anom)
+        if low_res:
+            reasons.append(
+                L(
+                    f"Bilgi notu: Görsel çözünürlüğü düşük ({cw}×{ch} < 300px) olduğu için nihai kararda VLM anlamsal analizi birincil otorite olarak kullanıldı.",
+                    f"Info note: Because image resolution is low ({cw}×{ch} < 300px), VLM semantic analysis was given primary authority for the final verdict.",
+                )
+            )
     else:
-        verdict = calibration.standardized_verdict(fused_pct, low_confidence=low_conf)
+        # Local-only decision path (VLM is OFF or fell back cleanly)
+        if is_ui_screenshot:
+            fused_pct = round(min(42.0, 28.0 + 0.14 * raw_fused), 1)
+            low_conf = True
+            verdict = SCREENSHOT_UI_VERDICT
+            warnings.insert(0, {"key": "ui_screenshot", "label": SCREENSHOT_UI_WARNING})
+            reasons.insert(0, SCREENSHOT_UI_WARNING)
+            if raw_neural_pct is not None:
+                reasons.insert(
+                    1,
+                    L(
+                        f"Ham fotoğraf sınıflandırıcı çıktısı (%{raw_neural_pct}) dijital arayüz/ızgara kenarları nedeniyle yanlış pozitif eğilimlidir ve belirsiz banda çekilmiştir (%{fused_pct}).",
+                        f"Raw photo-classifier output ({raw_neural_pct}%) is prone to false positives on digital UI/grid edges and was dampened to the uncertain band ({fused_pct}%).",
+                    ),
+                )
+        elif low_res and not strong:
+            # Low-Resolution Guardrail (<300px without VLM): NEVER output a green "Likely Human" verdict!
+            fused_pct = round(min(54.0, max(38.0, 38.0 + 0.16 * raw_fused)), 1)
+            low_conf = True
+            verdict = LOW_RES_VERDICT
+            if low_res_warn:
+                warnings.insert(0, {"key": "low_resolution", "label": low_res_warn})
+                reasons.insert(0, low_res_warn)
+        else:
+            fused_pct = raw_fused
+            if neural_pct is not None:
+                reasons.insert(
+                    0,
+                    L(
+                        f"Nöral görsel sınıflandırıcı ({mdl_summary}) → %{neural_pct} AI olasılığı "
+                        f"(%85 Nöral + %15 Adli = %{fused_pct}).",
+                        f"Neural image classifier ({mdl_summary}) → {neural_pct}% AI probability "
+                        f"(85% Neural + 15% Forensics = {fused_pct}%).",
+                    ),
+                )
+            verdict = calibration.standardized_verdict(fused_pct, low_confidence=low_conf)
 
     warnings.append(warning_payload("heuristic_only"))
 
@@ -548,23 +819,32 @@ def analyze_image(
         "badge": BADGES[mode],
         "is_screenshot_or_ui": is_ui_screenshot,
         "screenshot_warning": SCREENSHOT_UI_WARNING if is_ui_screenshot else None,
+        "low_resolution": low_res,
+        "low_resolution_warning": low_res_warn if (low_res and not vlm_used) else None,
+        "letterbox_crop": letterbox_info,
         "ui_forensics": ui_metrics,
+        "ui_guardrail_overridden_by_vlm": vlm_overrode_guardrail,
+        "vlm": vlm_report,
         "low_confidence": low_conf,
         "ai_probability": None if low_conf else fused_pct,
         "ai_signal_score": fused_pct,
-        "neural_score": fused_pct if is_ui_screenshot else neural_pct,
+        "neural_score": fused_pct if (is_ui_screenshot or (low_res and not vlm_used)) else neural_pct,
         "raw_neural_score": raw_neural_pct,
         "heuristic_score": forensic_score,
+        "vlm_semantic_score": vlm_report["semantic_ai_probability"] if vlm_used and vlm_report else None,
         "fusion_weights": {"neural": config.NEURAL_WEIGHT, "heuristic": config.HEURISTIC_WEIGHT},
         "models": model_details,
         "image": {
             "width": img.width,
             "height": img.height,
+            "analyzed_width": cw,
+            "analyzed_height": ch,
             "format": img.format,
             "mode": img.mode,
             "size_bytes": len(data),
         },
         "metadata": {**meta, "ai_signatures": signatures},
+        "ela": ela,
         "fft": fft,
         "spectrum_png_base64": spectrum_b64,
         "verdict": verdict,

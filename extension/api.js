@@ -35,15 +35,19 @@ async function apiFetch(path, options = {}) {
   return body;
 }
 
-const postJson = (path, data) => apiFetch(path, {
-  method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+const postJson = (path, data, extraHeaders = {}) => apiFetch(path, {
+  method: "POST",
+  headers: { "Content-Type": "application/json", ...extraHeaders },
+  body: JSON.stringify(data),
 });
 
-function postFile(path, blob, filename, fields = {}) {
+function postFile(path, blob, filename, fields = {}, extraHeaders = {}) {
   const fd = new FormData();
   fd.append("file", blob, filename);
-  for (const [k, v] of Object.entries(fields)) fd.append(k, String(v));
-  return apiFetch(path, { method: "POST", body: fd });
+  for (const [k, v] of Object.entries(fields)) {
+    if (v !== undefined && v !== null) fd.append(k, String(v));
+  }
+  return apiFetch(path, { method: "POST", headers: { ...extraHeaders }, body: fd });
 }
 
 /** Start an async backend job and poll until it finishes. */

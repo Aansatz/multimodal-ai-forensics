@@ -2,7 +2,16 @@
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
-const state = { mode: "fast", online: false, health: null };
+const state = {
+  mode: "fast",
+  online: false,
+  health: null,
+  enableVlm: false, // strictly OFF by default (100% local unless user opts in)
+  geminiApiKey: "",
+  githubToken: "",
+};
+
+const renderedResults = new WeakMap();
 
 /* ------------------------------------------------------------------ language-reactive bindings */
 const live = new Map();
@@ -32,6 +41,8 @@ async function setLang(lang, persist = true) {
   applyStaticI18n();
   updateModeUi();
   updateStatusUi();
+  updateSettingsUi();
+  syncVlmBars();
   updateTextCount();
   for (const [el, fn] of live) {
     if (el.isConnected) el.innerHTML = fn();
@@ -53,6 +64,153 @@ function updateModeUi() {
     b.setAttribute("aria-checked", on ? "true" : "false");
   });
   $("#modeDesc").textContent = t(state.mode === "max" ? "modeMaxDesc" : "modeFastDesc");
+  syncVlmBars();
+}
+
+function updateSettingsUi() {
+  const badge = $("#keyStatusBadge");
+  if (!badge) return;
+  const hasKey = Boolean(state.geminiApiKey && state.geminiApiKey.trim().length >= 12);
+  badge.textContent = t(hasKey ? "keySavedBadge" : "keyEmptyBadge");
+  badge.classList.toggle("saved", hasKey);
+}
+
+function openSettingsAndFocusKey() {
+  const panel = $("#settingsPanel");
+  const btn = $("#btnSettings");
+  if (panel) panel.hidden = false;
+  if (btn) btn.classList.add("active");
+  const inp = $("#geminiKeyInput");
+  if (inp) inp.focus();
+}
+
+function syncVlmBars() {
+  const hasKey = Boolean(state.geminiApiKey && state.geminiApiKey.trim().length >= 12);
+  $$(".vlm-bar").forEach((bar) => {
+    bar.hidden = false;
+    const cb = $(".vlm-toggle-cb", bar);
+    const note = $(".vlm-privacy-note", bar);
+    const keyBtn = $(".btn-open-vlm-settings", bar);
+    if (cb) cb.checked = state.enableVlm;
+    if (note) note.hidden = !state.enableVlm;
+    if (keyBtn) keyBtn.hidden = !(state.enableVlm && !hasKey);
+  });
+}
+
+async function resolveSavedGeminiKey() {
+  const domVal = ($("#geminiKeyInput") && $("#geminiKeyInput").value || "").trim();
+  if (domVal.length >= 12 && domVal !== state.geminiApiKey) {
+    state.geminiApiKey = domVal;
+    await chrome.storage.local.set({ geminiApiKey: domVal });
+    updateSettingsUi();
+  }
+  if (state.geminiApiKey && state.geminiApiKey.trim().length >= 12) {
+    return state.geminiApiKey.trim();
+  }
+  try {
+    const stored = await chrome.storage.local.get(["geminiApiKey"]);
+    if (stored && stored.geminiApiKey) {
+      state.geminiApiKey = String(stored.geminiApiKey).trim();
+      if ($("#geminiKeyInput")) $("#geminiKeyInput").value = state.geminiApiKey;
+      updateSettingsUi();
+      return state.geminiApiKey;
+    }
+  } catch (_) {}
+  return (state.geminiApiKey || domVal || "").trim();
+}
+
+function initSettingsAndVlm() {
+  const panel = $("#settingsPanel");
+  const btn = $("#btnSettings");
+  const gemInp = $("#geminiKeyInput");
+  const ghInp = $("#githubTokenInput");
+
+  gemInp.value = state.geminiApiKey;
+  ghInp.value = state.githubToken;
+  updateSettingsUi();
+
+  btn.onclick = () => {
+    panel.hidden = !panel.hidden;
+    btn.classList.toggle("active", !panel.hidden);
+  };
+
+  $("#btnToggleKeyVis").onclick = () => {
+    const next = gemInp.type === "password" ? "text" : "password";
+    gemInp.type = next;
+    ghInp.type = next;
+  };
+
+  // Auto-persist immediately on paste/input so keys are saved even if user forgets to click Save
+  const persistInputs = async () => {
+    state.geminiApiKey = gemInp.value.trim();
+    state.githubToken = ghInp.value.trim();
+    await chrome.storage.local.set({
+      geminiApiKey: state.geminiApiKey,
+      githubToken: state.githubToken,
+    });
+    updateSettingsUi();
+    syncVlmBars();
+  };
+  gemInp.addEventListener("input", persistInputs);
+  gemInp.addEventListener("change", persistInputs);
+  ghInp.addEventListener("change", persistInputs);
+
+  $("#btnSaveKeys").onclick = async () => {
+    await persistInputs();
+    panel.hidden = true;
+    btn.classList.remove("active");
+  };
+
+  $("#btnClearKeys").onclick = async () => {
+    state.geminiApiKey = "";
+    state.githubToken = "";
+    state.enableVlm = false;
+    gemInp.value = "";
+    ghInp.value = "";
+    await chrome.storage.local.remove(["geminiApiKey", "githubToken", "enableVlm"]);
+    updateSettingsUi();
+    syncVlmBars();
+  };
+
+  document.addEventListener("change", (e) => {
+    if (e.target && e.target.classList && e.target.classList.contains("vlm-toggle-cb")) {
+      state.enableVlm = Boolean(e.target.checked);
+      chrome.storage.local.set({ enableVlm: state.enableVlm });
+      if (state.enableVlm && state.mode !== "max") {
+        setMode("max");
+      } else {
+        syncVlmBars();
+      }
+      if (state.enableVlm && (!state.geminiApiKey || state.geminiApiKey.trim().length < 12)) {
+        openSettingsAndFocusKey();
+      }
+    }
+  });
+
+  document.addEventListener("click", (e) => {
+    const openKeyBtn = e.target.closest && e.target.closest(".btn-open-vlm-settings");
+    if (openKeyBtn) {
+      openSettingsAndFocusKey();
+      return;
+    }
+    const htmlBtn = e.target.closest && e.target.closest(".btn-export-html");
+    if (htmlBtn) {
+      const container = htmlBtn.closest(".result");
+      const entry = container && renderedResults.get(container);
+      if (entry && typeof downloadForensicReport === "function") {
+        downloadForensicReport(entry.result, htmlBtn.dataset.kind || entry.kind, LANG, entry.extra || {});
+      }
+      return;
+    }
+    const pdfBtn = e.target.closest && e.target.closest(".btn-export-pdf");
+    if (pdfBtn) {
+      const container = pdfBtn.closest(".result");
+      const entry = container && renderedResults.get(container);
+      if (entry && typeof printForensicReportPdf === "function") {
+        printForensicReportPdf(entry.result, pdfBtn.dataset.kind || entry.kind, LANG, entry.extra || {});
+      }
+    }
+  });
 }
 
 function updateStatusUi() {
@@ -107,11 +265,14 @@ function rerenderProgress() { progressBlocks.forEach((b) => b.render()); }
 async function runModalJob(startFn, renderFn, ui) {
   bindError(ui.errorEl, null);
   bindHtml(ui.resultEl, null);
+  renderedResults.delete(ui.resultEl);
   ui.buttons.forEach((b) => { if (b) b.disabled = true; });
   const ctrl = new AbortController();
   const prog = makeProgress(ui.progressEl, () => ctrl.abort());
   try {
     const result = await runJob(startFn, { onProgress: (j) => prog.update(j), signal: ctrl.signal });
+    const extra = ui.getExtra ? await ui.getExtra() : {};
+    renderedResults.set(ui.resultEl, { result, kind: ui.kind || "text", extra });
     bindHtml(ui.resultEl, () => renderFn(result));
     ui.resultEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
   } catch (e) {
@@ -122,6 +283,16 @@ async function runModalJob(startFn, renderFn, ui) {
     if (ui.afterRun) ui.afterRun();
     pollHealth();
   }
+}
+
+function blobToDataUrl(blob) {
+  return new Promise((resolve) => {
+    if (!blob) return resolve("");
+    const fr = new FileReader();
+    fr.onload = () => resolve(typeof fr.result === "string" ? fr.result : "");
+    fr.onerror = () => resolve("");
+    fr.readAsDataURL(blob);
+  });
 }
 
 /* ------------------------------------------------------------------ screenshot crop helpers */
@@ -316,14 +487,36 @@ class ImagePane {
     return true;
   }
 
-  analyzeImage() {
+  async analyzeImage() {
     if (!this.need()) return;
+    const cbEl = $(".vlm-toggle-cb", this.root);
+    const useVlm = Boolean(state.enableVlm || (cbEl && cbEl.checked));
+    const apiKey = useVlm ? await resolveSavedGeminiKey() : "";
+    if (useVlm && apiKey.length < 12) {
+      openSettingsAndFocusKey();
+      bindError(this.el.error, new Error(t("vlmNeedKeyPrompt")));
+      return;
+    }
     this.resetResults();
     const url = this.url;
+    const blobRef = this.blob;
+    const fields = {
+      mode: state.mode,
+      async_mode: true,
+      enable_vlm: useVlm ? "true" : "false",
+      lang: LANG,
+    };
+    const headers = {};
+    if (useVlm && apiKey) {
+      fields.gemini_api_key = apiKey;
+      headers["X-Gemini-Api-Key"] = apiKey;
+    }
     runModalJob(
-      () => postFile("/analyze/image", this.blob, this.name, { mode: state.mode, async_mode: true }),
+      () => postFile("/analyze/image", this.blob, this.name, fields, headers),
       (res) => renderImageResult(res, url),
       {
+        kind: "image",
+        getExtra: async () => ({ originalDataUrl: await blobToDataUrl(blobRef) }),
         progressEl: this.el.paneProgress,
         errorEl: this.el.error,
         resultEl: this.el.imageResult,
@@ -372,6 +565,7 @@ class ImagePane {
       () => postJson("/analyze/text", { text, mode: state.mode, async_mode: true }),
       renderTextResult,
       {
+        kind: "ocr_text",
         progressEl: this.el.progress,
         errorEl: this.el.textError,
         resultEl: this.el.textResult,
@@ -407,6 +601,7 @@ function updateTextCount() {
 function initTextTab() {
   let docFile = null;
   const ui = {
+    kind: "text",
     progressEl: $("#textProgress"),
     errorEl: $("#textError"),
     resultEl: $("#textResult"),
@@ -483,12 +678,30 @@ const EXT_LANG_MAP = {
 
 function initCodeTab() {
   let loadedFilename = "";
+  const pasteBox = $("#codePasteBox");
+  const githubBox = $("#codeGithubBox");
+  const btnSubPaste = $("#btnSubCodePaste");
+  const btnSubGh = $("#btnSubCodeGithub");
+
   const ui = {
+    kind: "code",
     progressEl: $("#codeProgress"),
     errorEl: $("#codeError"),
     resultEl: $("#codeResult"),
-    buttons: [$("#btnAnalyzeCode")],
+    buttons: [$("#btnAnalyzeCode"), $("#btnAnalyzeGithub")],
   };
+
+  const setCodeSubTab = (sub) => {
+    const isGh = sub === "github";
+    pasteBox.hidden = isGh;
+    githubBox.hidden = !isGh;
+    btnSubPaste.classList.toggle("active", !isGh);
+    btnSubGh.classList.toggle("active", isGh);
+    bindError(ui.errorEl, null);
+    bindHtml(ui.resultEl, null);
+  };
+  btnSubPaste.onclick = () => setCodeSubTab("paste");
+  btnSubGh.onclick = () => setCodeSubTab("github");
 
   $("#btnAnalyzeCode").onclick = () => {
     const code = $("#codeInput").value;
@@ -497,6 +710,7 @@ function initCodeTab() {
       return;
     }
     const langSel = $("#codeLangSelect").value;
+    ui.kind = "code";
     runModalJob(
       () =>
         postJson("/analyze/code", {
@@ -515,6 +729,32 @@ function initCodeTab() {
     $("#codeInput").value = "";
     loadedFilename = "";
     $("#codeLangSelect").value = "auto";
+    bindError(ui.errorEl, null);
+    bindHtml(ui.resultEl, null);
+  };
+
+  $("#btnAnalyzeGithub").onclick = () => {
+    const repoUrl = $("#githubUrlInput").value.trim();
+    if (!repoUrl) {
+      bindError(ui.errorEl, new Error(t("errNoGithubUrl")));
+      return;
+    }
+    ui.kind = "github";
+    const headers = state.githubToken ? { "X-GitHub-Token": state.githubToken.trim() } : {};
+    runModalJob(
+      () =>
+        postJson(
+          "/analyze/github",
+          { repo_url: repoUrl, mode: state.mode, async_mode: true },
+          headers
+        ),
+      renderGitHubResult,
+      ui
+    );
+  };
+
+  $("#btnClearGithub").onclick = () => {
+    $("#githubUrlInput").value = "";
     bindError(ui.errorEl, null);
     bindHtml(ui.resultEl, null);
   };
@@ -541,6 +781,7 @@ function initAudioTab() {
   const btnAnalyze = $("#btnAnalyzeAudio");
 
   const ui = {
+    kind: "audio",
     progressEl: $("#audioProgress"),
     errorEl: $("#audioError"),
     resultEl: $("#audioResult"),
@@ -603,6 +844,7 @@ function initVideoTab() {
   const btnAnalyze = $("#btnAnalyzeVideo");
 
   const ui = {
+    kind: "video",
     progressEl: $("#videoProgress"),
     errorEl: $("#videoError"),
     resultEl: $("#videoResult"),
@@ -660,13 +902,32 @@ function initVideoTab() {
   });
 
   $("#btnClearVideo").onclick = () => setVideo(null);
-  btnAnalyze.onclick = () => {
+  btnAnalyze.onclick = async () => {
     if (!videoFile) {
       bindError(ui.errorEl, new Error(t("errNoVideo")));
       return;
     }
+    const cbEl = $("#tab-video .vlm-toggle-cb");
+    const useVlm = Boolean(state.enableVlm || (cbEl && cbEl.checked));
+    const apiKey = useVlm ? await resolveSavedGeminiKey() : "";
+    if (useVlm && apiKey.length < 12) {
+      openSettingsAndFocusKey();
+      bindError(ui.errorEl, new Error(t("vlmNeedKeyPrompt")));
+      return;
+    }
+    const fields = {
+      mode: state.mode,
+      async_mode: true,
+      enable_vlm: useVlm ? "true" : "false",
+      lang: LANG,
+    };
+    const headers = {};
+    if (useVlm && apiKey) {
+      fields.gemini_api_key = apiKey;
+      headers["X-Gemini-Api-Key"] = apiKey;
+    }
     runModalJob(
-      () => postFile("/analyze/video", videoFile, videoFile.name, { mode: state.mode, async_mode: true }),
+      () => postFile("/analyze/video", videoFile, videoFile.name, fields, headers),
       renderVideoResult,
       ui
     );
@@ -675,16 +936,20 @@ function initVideoTab() {
 
 /* ------------------------------------------------------------------ Init */
 async function init() {
-  const stored = await chrome.storage.local.get(["lang", "mode", "tab"]);
+  const stored = await chrome.storage.local.get(["lang", "mode", "tab", "geminiApiKey", "githubToken", "enableVlm"]);
   const uiLang = (chrome.i18n && chrome.i18n.getUILanguage ? chrome.i18n.getUILanguage() : navigator.language) || "tr";
   const lang = stored.lang || (uiLang.toLowerCase().startsWith("tr") ? "tr" : "en");
   state.mode = stored.mode === "max" ? "max" : "fast";
+  state.geminiApiKey = stored.geminiApiKey || "";
+  state.githubToken = stored.githubToken || "";
+  state.enableVlm = Boolean(stored.enableVlm); // OFF by default on install, remembers user's explicit toggle
 
   $$(".lang-toggle button").forEach((b) => b.addEventListener("click", () => setLang(b.dataset.lang)));
   $$(".mode-btn").forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode)));
   $$(".tab").forEach((b) => b.addEventListener("click", () => activateTab(b.dataset.tab)));
 
   $$(".pane-host").forEach((h) => new ImagePane(h));
+  initSettingsAndVlm();
   initTextTab();
   initCodeTab();
   initAudioTab();

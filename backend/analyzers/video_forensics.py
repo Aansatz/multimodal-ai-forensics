@@ -30,7 +30,7 @@ import torch
 from PIL import Image
 
 from analyzers import audio_forensics, image_forensics
-from core import calibration, config
+from core import calibration, config, vlm_analyzer
 from core.i18n import BADGES, MODE_NAMES, L, warning_payload
 from core.model_manager import CancelledError, manager
 
@@ -135,15 +135,97 @@ def _downscale_bgr_to_pil(frame_bgr: np.ndarray, max_side: int = 512) -> Image.I
     return Image.fromarray(rgb)
 
 
+def _score_candidate_pil(pil_im: Image.Image) -> Tuple[float, float, bool, np.ndarray]:
+    """Compute Laplacian variance (sharpness), mean brightness, validity flag, and normalized RGB histogram."""
+    arr = np.asarray(pil_im, dtype=np.uint8)
+    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    mean_b = float(gray.mean())
+    std_b = float(gray.std())
+    valid_brightness = bool(14.0 <= mean_b <= 245.0 and std_b >= 6.0)
+
+    # 3x16=48-bin L2-normalized color histogram for fast scene-diversity comparison
+    hists = [cv2.calcHist([arr], [ch], None, [16], [0, 256]).ravel() for ch in range(3)]
+    vec = np.concatenate(hists).astype(np.float32)
+    norm = float(np.linalg.norm(vec)) or 1.0
+    return sharpness, mean_b, valid_brightness, (vec / norm)
+
+
+def _select_sharpest_diverse_candidates(
+    candidates: List[Tuple[float, Image.Image]],
+    n_target: int,
+    duration: float,
+) -> Tuple[List[dict], dict]:
+    """Select the top `n_target` sharpest, brightness-valid, scene-diverse keyframes from 15-20 candidates."""
+    scored: List[dict] = []
+    for idx, (ts, pil_im) in enumerate(candidates):
+        sharp, bright, valid_b, hist = _score_candidate_pil(pil_im)
+        scored.append({
+            "cand_idx": idx,
+            "timestamp_sec": ts,
+            "pil": pil_im,
+            "sharpness_score": round(sharp, 2),
+            "brightness_mean": round(bright, 1),
+            "brightness_valid": valid_b,
+            "hist": hist,
+        })
+
+    valid_pool = [c for c in scored if c["brightness_valid"]]
+    pool = valid_pool if len(valid_pool) >= min(n_target, len(scored)) else scored
+    # Sort descending by Laplacian sharpness
+    ranked = sorted(pool, key=lambda c: c["sharpness_score"], reverse=True)
+
+    selected: List[dict] = []
+    min_time_gap = max(0.15, duration / float(max(2, n_target + 2))) if duration > 0 else 0.0
+
+    # Pass 1: Sharpest frames that ALSO maximize scene/temporal diversity (skip duplicate static neighbors)
+    for cand in ranked:
+        if len(selected) >= n_target:
+            break
+        too_similar = False
+        for prev in selected:
+            hist_sim = float(np.dot(cand["hist"], prev["hist"]))
+            close_in_time = abs(cand["timestamp_sec"] - prev["timestamp_sec"]) < min_time_gap
+            if hist_sim >= 0.985 and close_in_time:
+                too_similar = True
+                break
+        if not too_similar:
+            selected.append(cand)
+
+    # Pass 2: If fewer than `n_target` selected (e.g. static camera clip), fill remaining slots purely by sharpness!
+    if len(selected) < min(n_target, len(ranked)):
+        used_ids = {c["cand_idx"] for c in selected}
+        for cand in ranked:
+            if cand["cand_idx"] not in used_ids:
+                selected.append(cand)
+                used_ids.add(cand["cand_idx"])
+                if len(selected) >= n_target:
+                    break
+
+    # Return in chronological timestamp order
+    selected.sort(key=lambda c: (c["timestamp_sec"], c["cand_idx"]))
+    stats = {
+        "selection_method": "sharpness_and_scene_diversity",
+        "candidate_frames_evaluated": len(scored),
+        "brightness_valid_candidates": len(valid_pool),
+        "max_sharpness_score": round(max((c["sharpness_score"] for c in selected), default=0.0), 2),
+        "min_selected_sharpness": round(min((c["sharpness_score"] for c in selected), default=0.0), 2),
+    }
+    return selected, stats
+
+
 def _seek_keyframes(
     video_path: str,
     n_target: int,
     ff_duration: Optional[float],
-) -> Tuple[List[Tuple[float, Image.Image]], dict]:
-    """Seek directly to `n_target` evenly spaced timestamps without decoding intermediate frames."""
+) -> Tuple[List[dict], dict]:
+    """Sample 15-20 lightweight candidate frames across the video and select the top 3-5 sharpest diverse keyframes."""
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         raise ValueError("invalid_video: OpenCV could not open container")
+
+    n_candidates = max(n_target, config.VIDEO_CANDIDATE_FRAMES)
+    raw_candidates: List[Tuple[float, Image.Image]] = []
 
     try:
         fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
@@ -161,43 +243,44 @@ def _seek_keyframes(
         else:
             duration = 0.0
 
-        frames_out: List[Tuple[float, Image.Image]] = []
-        if frame_count >= n_target and frame_count >= 6:
-            # Sample interior positions (8% .. 92%) to avoid pure black fade-in / fade-out frames
-            lo = max(0, int(round(0.08 * (frame_count - 1))))
-            hi = min(frame_count - 1, int(round(0.92 * (frame_count - 1))))
-            if hi <= lo:
-                lo, hi = 0, frame_count - 1
-            indices = np.unique(np.round(np.linspace(lo, hi, n_target)).astype(int))
+        if frame_count >= 2:
+            # Sample up to 18 evenly spaced candidate indices across [4% .. 96%] (all frames if frame_count <= 18)
+            if frame_count <= n_candidates:
+                indices = np.arange(0, frame_count, dtype=int)
+            else:
+                lo = max(0, int(round(0.04 * (frame_count - 1))))
+                hi = min(frame_count - 1, int(round(0.96 * (frame_count - 1))))
+                if hi <= lo:
+                    lo, hi = 0, frame_count - 1
+                indices = np.unique(np.round(np.linspace(lo, hi, n_candidates)).astype(int))
             for idx in indices:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
                 ok, bgr = cap.read()
                 if ok and bgr is not None and bgr.size > 0:
+                    if orig_w == 0:
+                        orig_h, orig_w = bgr.shape[:2]
                     ts = round(int(idx) / fps, 2)
-                    frames_out.append((ts, _downscale_bgr_to_pil(bgr, config.VIDEO_MAX_FRAME_SIDE)))
+                    raw_candidates.append((ts, _downscale_bgr_to_pil(bgr, config.VIDEO_MAX_FRAME_SIDE)))
         else:
-            # Very short clip or unknown frame_count: seek by millisecond timestamps or read sparse steps
             dur_est = max(0.5, ff_duration or duration or 2.0)
-            timestamps = np.linspace(0.1 * dur_est, 0.88 * dur_est, n_target)
+            timestamps = np.linspace(0.05 * dur_est, 0.92 * dur_est, n_candidates)
             for ts in timestamps:
                 cap.set(cv2.CAP_PROP_POS_MSEC, float(ts * 1000.0))
                 ok, bgr = cap.read()
                 if ok and bgr is not None and bgr.size > 0:
                     if orig_w == 0:
                         orig_h, orig_w = bgr.shape[:2]
-                    frames_out.append((round(float(ts), 2), _downscale_bgr_to_pil(bgr, config.VIDEO_MAX_FRAME_SIDE)))
-                if len(frames_out) >= n_target:
-                    break
+                    raw_candidates.append((round(float(ts), 2), _downscale_bgr_to_pil(bgr, config.VIDEO_MAX_FRAME_SIDE)))
     finally:
         cap.release()
 
     # Fallback via ffmpeg single-frame seek if OpenCV lacked codec support (e.g. AV1/VP9 build)
-    if not frames_out:
+    if not raw_candidates:
         import imageio_ffmpeg
 
         ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
         dur_est = max(0.5, ff_duration or 2.0)
-        for ts in np.linspace(0.1 * dur_est, 0.85 * dur_est, n_target):
+        for ts in np.linspace(0.08 * dur_est, 0.90 * dur_est, min(12, n_candidates)):
             proc = subprocess.run(
                 [
                     ffmpeg_exe, "-y", "-ss", f"{ts:.2f}", "-i", video_path,
@@ -213,33 +296,37 @@ def _seek_keyframes(
                 im = Image.open(io.BytesIO(proc.stdout)).convert("RGB")
                 if orig_w == 0:
                     orig_w, orig_h = im.size
-                frames_out.append((round(float(ts), 2), im))
+                raw_candidates.append((round(float(ts), 2), im))
 
-    if not frames_out:
+    if not raw_candidates:
         raise ValueError("invalid_video: no decodable video frames found")
 
+    est_dur = round(ff_duration or duration or (raw_candidates[-1][0] + 0.1), 2)
+    selected_keyframes, sel_stats = _select_sharpest_diverse_candidates(raw_candidates, n_target, est_dur)
+
     video_meta = {
-        "width": orig_w or frames_out[0][1].width,
-        "height": orig_h or frames_out[0][1].height,
+        "width": orig_w or selected_keyframes[0]["pil"].width,
+        "height": orig_h or selected_keyframes[0]["pil"].height,
         "fps": round(fps, 2),
         "frame_count": frame_count,
-        "duration_seconds": round(ff_duration or duration or (frames_out[-1][0] + 0.1), 2),
-        "sampled_keyframes": len(frames_out),
+        "duration_seconds": est_dur,
+        "sampled_keyframes": len(selected_keyframes),
         "downscaled_max_side": config.VIDEO_MAX_FRAME_SIDE,
+        **sel_stats,
     }
-    return frames_out, video_meta
+    return selected_keyframes, video_meta
 
 
 @torch.inference_mode()
 def _score_keyframes_sequential(
-    frames: List[Tuple[float, Image.Image]],
+    keyframes: List[dict],
     mode: str,
     deadline: float,
     progress: Optional[ProgressCb],
     cancelled: Optional[CancelCb],
 ) -> Tuple[List[dict], List[str], bool]:
     """Score downscaled keyframes sequentially: FFT first, then ViT model(s) one model at a time, then release RAM."""
-    n_f = len(frames)
+    n_f = len(keyframes)
     repos = config.IMAGE_CLASSIFIERS[mode]
     per_frame_model_probs: List[List[float]] = [[] for _ in range(n_f)]
     models_used: List[str] = []
@@ -249,9 +336,10 @@ def _score_keyframes_sequential(
     fft_infos = []
     thumbs_b64 = []
     spectra_b64 = []
-    for fi, (ts, pil_im) in enumerate(frames):
+    for kf in keyframes:
         if cancelled and cancelled():
             raise CancelledError()
+        pil_im = kf["pil"]
         fft_meta, spec_b64 = image_forensics._fft_analysis(pil_im)
         fft_infos.append(fft_meta)
         spectra_b64.append(spec_b64)
@@ -277,13 +365,15 @@ def _score_keyframes_sequential(
                 param_dtype = next(res.model.parameters()).dtype
                 short_m = repo.split("/")[-1]
 
-                for fi, (ts, pil_im) in enumerate(frames):
+                for fi, kf in enumerate(keyframes):
                     if cancelled and cancelled():
                         raise CancelledError()
                     if time.time() > deadline - 3.0:
                         partial_timeout = True
                         break
-                    log.info("[%s] Frame %d/%d (t=%.2fs)...", short_m, fi + 1, n_f, ts)
+                    ts = kf["timestamp_sec"]
+                    pil_im = kf["pil"]
+                    log.info("[%s] Frame %d/%d (t=%.2fs, sharp=%.1f)...", short_m, fi + 1, n_f, ts, kf["sharpness_score"])
                     if progress:
                         progress(mi * n_f + fi, len(repos) * n_f + 1, "video_frames")
                     inputs = res.processor(images=pil_im, return_tensors="pt")
@@ -302,7 +392,9 @@ def _score_keyframes_sequential(
             manager.release_all()
 
     frame_reports: List[dict] = []
-    for fi, (ts, pil_im) in enumerate(frames):
+    for fi, kf in enumerate(keyframes):
+        ts = kf["timestamp_sec"]
+        pil_im = kf["pil"]
         m_probs = per_frame_model_probs[fi]
         if len(m_probs) >= 2:
             neural_p = 0.60 * m_probs[0] + 0.40 * m_probs[1]
@@ -321,6 +413,8 @@ def _score_keyframes_sequential(
             "timestamp_sec": ts,
             "width": pil_im.width,
             "height": pil_im.height,
+            "sharpness_score": kf["sharpness_score"],
+            "brightness_mean": kf["brightness_mean"],
             "neural_score": round(neural_p, 1),
             "ai_probability": fused_f,
             "verdict": calibration.standardized_verdict(fused_f, low_confidence=False),
@@ -421,6 +515,9 @@ def analyze_video(
     data: bytes,
     filename: str = "video.mp4",
     mode: str = config.DEFAULT_MODE,
+    enable_vlm: bool = False,
+    gemini_api_key: Optional[str] = None,
+    lang: str = "tr",
     progress: Optional[ProgressCb] = None,
     cancelled: Optional[CancelCb] = None,
 ) -> dict:
@@ -461,6 +558,22 @@ def analyze_video(
             cancelled=cancelled,
         )
 
+    # Step 3: Optional VLM Semantic Deep Analysis on the single sharpest keyframe
+    vlm_report: Optional[dict] = None
+    if enable_vlm and keyframes:
+        if progress:
+            progress(1, 2, "vlm_semantic")
+        sharpest_kf = max(keyframes, key=lambda k: k["sharpness_score"])
+        crop_pil, _ = image_forensics.crop_letterbox_bars(sharpest_kf["pil"])
+        vlm_report = vlm_analyzer.analyze_image_with_vlm(
+            crop_pil,
+            api_key=gemini_api_key,
+            lang=lang,
+            context_hint="video_keyframe",
+        )
+        vlm_report["analyzed_timestamp_sec"] = sharpest_kf["timestamp_sec"]
+        vlm_report["analyzed_sharpness_score"] = sharpest_kf["sharpness_score"]
+
     if progress:
         progress(1, 1, "finalizing")
 
@@ -474,6 +587,9 @@ def analyze_video(
     warnings: List[dict] = []
     reasons: List[dict] = []
 
+    if vlm_report and not vlm_report.get("used") and vlm_report.get("warning_payload"):
+        warnings.append(vlm_report["warning_payload"])
+
     if ai_sigs:
         gen_names = ", ".join(s["generator"] for s in ai_sigs)
         reasons.append(L(
@@ -482,9 +598,11 @@ def analyze_video(
         ))
 
     reasons.append(L(
-        f"Görsel kare analizi ({len(frame_reports)} anahtar kare, en uzun kenar ≤512px): "
+        f"Akıllı anahtar kare seçimi ({video_meta['candidate_frames_evaluated']} aday kareden en net ve çeşitli "
+        f"{len(frame_reports)} kare seçildi, maks. keskinlik {video_meta['max_sharpness_score']}): "
         f"tepe %{vis_peak:.1f} / ortalama %{vis_mean:.1f} → %{visual_ai_pct} görsel AI sinyali.",
-        f"Visual keyframe analysis ({len(frame_reports)} keyframes, max side ≤512px): "
+        f"Smart keyframe selection ({len(frame_reports)} sharpest & most diverse keyframes chosen from "
+        f"{video_meta['candidate_frames_evaluated']} candidates, max sharpness {video_meta['max_sharpness_score']}): "
         f"peak {vis_peak:.1f}% / mean {vis_mean:.1f}% → {visual_ai_pct}% visual AI signal.",
     ))
 
@@ -506,6 +624,28 @@ def analyze_video(
         combined_neural = visual_neural_pct
         warnings.append(warning_payload("video_no_audio"))
 
+    # Fuse VLM semantic analysis if active & succeeded
+    vlm_used = bool(vlm_report and vlm_report.get("used"))
+    if vlm_used and vlm_report is not None:
+        sem_p = float(vlm_report["semantic_ai_probability"])
+        fused_with_vlm, _ = vlm_analyzer.fuse_vlm_with_local_image(
+            overall_pct,
+            vlm_report,
+            low_resolution=min(video_meta["width"], video_meta["height"]) < config.LOW_RES_IMAGE_SIDE,
+        )
+        overall_pct = fused_with_vlm
+        reasons.insert(
+            0,
+            L(
+                f"Anlamsal Derin Analiz ({vlm_report['model']}, t={vlm_report['analyzed_timestamp_sec']}s en net kare) → "
+                f"%{sem_p} anlamsal AI olasılığı ({vlm_report['category_label']['tr']}) → birleşik skor %{overall_pct}.",
+                f"Semantic Deep Analysis ({vlm_report['model']}, sharpest frame at t={vlm_report['analyzed_timestamp_sec']}s) → "
+                f"{sem_p}% semantic AI probability ({vlm_report['category_label']['en']}) → fused score {overall_pct}%.",
+            ),
+        )
+        for anom in vlm_report.get("anomalies", [])[:4]:
+            reasons.insert(1, anom)
+
     # Strong deterministic generator provenance (`Sora`, `Runway`, `Veo`, `Kling`, `HeyGen`, etc.)
     strong_gen = [s for s in ai_sigs if s["keyword"] != "c2pa"]
     if strong_gen:
@@ -517,8 +657,8 @@ def analyze_video(
 
     elapsed = round(time.time() - t0, 2)
     log.info(
-        "Video analysis finished in %.2fs (%d frames, audio=%s) -> %.1f%% AI",
-        elapsed, len(frame_reports), audio_summary.get("available"), overall_pct,
+        "Video analysis finished in %.2fs (%d/%d frames, audio=%s, vlm=%s) -> %.1f%% AI",
+        elapsed, len(frame_reports), video_meta["candidate_frames_evaluated"], audio_summary.get("available"), vlm_used, overall_pct,
     )
 
     return {
@@ -526,10 +666,13 @@ def analyze_video(
         "mode": mode,
         "mode_label": MODE_NAMES[mode],
         "badge": BADGES[mode],
+        "selection_method": "sharpness_and_scene_diversity",
         "low_confidence": False,
         "ai_probability": overall_pct,
         "visual_ai_probability": visual_ai_pct,
         "audio_ai_probability": audio_summary.get("ai_probability") if audio_summary.get("available") else None,
+        "vlm_semantic_score": vlm_report["semantic_ai_probability"] if vlm_used and vlm_report else None,
+        "vlm": vlm_report,
         "neural_score": combined_neural,
         "heuristic_score": round(max(45.0, 95.0 if strong_gen else 48.0), 1),
         "fusion_weights": {"neural": config.NEURAL_WEIGHT, "heuristic": config.HEURISTIC_WEIGHT},
@@ -543,6 +686,7 @@ def analyze_video(
         "models": {
             "visual_classifiers": vis_models,
             "audio_classifier": (audio_summary.get("model") or {}).get("repo_id"),
+            "vlm_model": vlm_report.get("model") if vlm_used and vlm_report else None,
         },
         "frames": frame_reports,
         "audio_track": audio_summary,

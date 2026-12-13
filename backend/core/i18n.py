@@ -71,6 +71,30 @@ WARNINGS: Dict[str, Label] = {
         "Tablo, dosya listesi veya bozuk OCR metni tespit edildi. Güvenilir AI tespiti için en az 2–3 cümlelik düz paragraf seçin.",
         "Table, file list, or noisy OCR text detected. For reliable AI detection, select clean prose paragraphs (at least 2–3 full sentences).",
     ),
+    "letterbox_cropped": L(
+        "Ekran görüntüsündeki siyah/koyu kenar bantları (letterbox) otomatik kırpılarak iç sahne analiz edildi.",
+        "Uniform black/dark letterbox bars were automatically cropped so analysis focused on the interior scene.",
+    ),
+    "vlm_missing_key": L(
+        "Anlamsal Derin Analiz (VLM) seçildi ancak Gemini API anahtarı gönderilmedi; yalnızca yerel adli analiz sonuçları döndürüldü.",
+        "Semantic Deep Analysis (VLM) was enabled without a Gemini API key; returning local forensic results only.",
+    ),
+    "vlm_invalid_key": L(
+        "Gemini API anahtarı geçersiz veya yetkisiz; VLM katmanı atlanarak yerel adli analiz tamamlandı.",
+        "Gemini API key was rejected or invalid; VLM layer was skipped and local forensic results are shown.",
+    ),
+    "vlm_unavailable": L(
+        "Gemini VLM servisine ulaşılamadı veya kota/zaman aşımı oluştu; yerel adli analiz sonuçları döndürüldü.",
+        "Gemini VLM service could not be reached or timed out; local forensic results are shown.",
+    ),
+    "github_partial_commits": L(
+        "GitHub API hız sınırı nedeniyle bazı commit detayları kısmi olarak incelendi (token ekleyerek limiti artırabilirsiniz).",
+        "Some commit file details were partially sampled due to GitHub API rate limits (add a GitHub token for higher limits).",
+    ),
+    "github_no_code_files": L(
+        "Depoda desteklenen kaynak kod dosyası bulunamadı; değerlendirme yalnızca commit geçmişi adli metriklerine dayandırıldı.",
+        "No supported source code files were found in the repository; verdict is based on commit history forensics.",
+    ),
     "video_audio_capped": L(
         "CPU hız sınırı kapsamında videonun ses kanalının ilk 15 saniyesi analiz edildi.",
         "Analyzed the first 15 seconds of the video's audio track for fast CPU execution.",
@@ -128,6 +152,22 @@ ERRORS: Dict[str, Label] = {
         "Video dosyası 50 MB sınırını aşıyor. Lütfen 50 MB altında bir video yükleyin.",
         "Video file exceeds the 50 MB limit. Please upload a video smaller than 50 MB.",
     ),
+    "invalid_github_url": L(
+        "Geçersiz GitHub depo adresi. Lütfen https://github.com/kullanici/depo biçiminde girin.",
+        "Invalid GitHub repository URL. Please use https://github.com/owner/repo format.",
+    ),
+    "github_not_found": L(
+        "GitHub deposu bulunamadı veya gizli (private). Açık bir depo girin veya GitHub erişim anahtarı ekleyin.",
+        "GitHub repository was not found or is private. Enter a public repo URL or provide a GitHub token.",
+    ),
+    "github_rate_limit": L(
+        "GitHub API istek sınırı doldu. Ayarlar panelinden isteğe bağlı GitHub Token ekleyerek devam edebilirsiniz.",
+        "GitHub API rate limit exceeded. Add an optional GitHub Token in Settings to continue.",
+    ),
+    "github_unreachable": L(
+        "GitHub API sunucusuna bağlanılamadı (ağ bağlantısını kontrol edin).",
+        "Could not connect to GitHub API (check your network connection).",
+    ),
     "model_load_failed": L(
         "Model yüklenemedi (internet bağlantısı, disk veya bellek sorunu olabilir).",
         "Model could not be loaded (network, disk or memory problem).",
@@ -152,8 +192,11 @@ STAGES: Dict[str, Label] = {
     "classifying": L("Nöral sınıflandırıcı çalışıyor", "Neural classifier running"),
     "images": L("Gömülü görseller analiz ediliyor", "Analyzing embedded images"),
     "acoustic": L("Akustik analiz", "Acoustic analysis"),
-    "video_frames": L("Video kareleri taranıyor", "Scanning video keyframes"),
+    "video_frames": L("En net video kareleri seçilip taranıyor", "Selecting & scanning sharpest keyframes"),
     "video_audio": L("Video ses kanalı inceleniyor", "Analyzing video audio track"),
+    "vlm_semantic": L("Anlamsal Derin Analiz (Gemini VLM) çalışıyor…", "Running Semantic Deep Analysis (Gemini VLM)…"),
+    "github_commits": L("GitHub commit geçmişi inceleniyor…", "Inspecting GitHub commit history…"),
+    "github_code": L("Depo kaynak kodları nöral modelle taranıyor…", "Scanning repository source files with neural LM…"),
     "scanning": L("Taranıyor", "Scanning"),
     "finalizing": L("Sonuçlar birleştiriliyor…", "Fusing results…"),
 }

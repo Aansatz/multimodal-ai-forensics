@@ -50,25 +50,81 @@ DOMAIN_CALIBRATION: Dict[str, dict] = {
         "weights": (0.34, 0.28, 0.20, 0.18),
     },
     "text_15b": {
-        "bino_mid": 1.005,
-        "bino_scale": 0.028,
-        "curv_mid": 0.20,
-        "curv_scale": 0.75,
-        "rank_mid": 1.65,
-        "rank_scale": 0.30,
-        "top5_mid": 0.64,
-        "top5_scale": 0.075,
+        "bino_mid": 1.135,
+        "bino_scale": 0.040,
+        "curv_mid": -2.40,
+        "curv_scale": 0.60,
+        "po_mid": 1.016,
+        "po_scale": 0.012,
+        "rank_mid": 2.34,
+        "rank_scale": 0.20,
+        "top5_mid": 0.515,
+        "top5_scale": 0.042,
         "weights": (0.28, 0.28, 0.24, 0.20),
     },
     "text_05b": {
-        "bino_mid": 0.955,
+        "bino_mid": 1.155,
+        "bino_scale": 0.038,
+        "curv_mid": -2.65,
+        "curv_scale": 0.55,
+        "po_mid": 1.018,
+        "po_scale": 0.011,
+        "rank_mid": 2.38,
+        "rank_scale": 0.18,
+        "top5_mid": 0.505,
+        "top5_scale": 0.038,
+        "weights": (0.28, 0.28, 0.24, 0.20),
+    },
+    "text_en_05b": {
+        "bino_mid": 1.155,
+        "bino_scale": 0.038,
+        "curv_mid": -2.65,
+        "curv_scale": 0.55,
+        "po_mid": 1.018,
+        "po_scale": 0.011,
+        "rank_mid": 2.38,
+        "rank_scale": 0.18,
+        "top5_mid": 0.505,
+        "top5_scale": 0.038,
+        "weights": (0.28, 0.28, 0.24, 0.20),
+    },
+    "text_tr_05b": {
+        "bino_mid": 0.996,
         "bino_scale": 0.032,
-        "curv_mid": 0.55,
-        "curv_scale": 0.85,
-        "rank_mid": 1.95,
-        "rank_scale": 0.36,
-        "top5_mid": 0.56,
-        "top5_scale": 0.080,
+        "curv_mid": 0.38,
+        "curv_scale": 0.72,
+        "po_mid": 0.960,
+        "po_scale": 0.015,
+        "rank_mid": 2.14,
+        "rank_scale": 0.21,
+        "top5_mid": 0.575,
+        "top5_scale": 0.045,
+        "weights": (0.28, 0.28, 0.24, 0.20),
+    },
+    "text_en_15b": {
+        "bino_mid": 1.135,
+        "bino_scale": 0.040,
+        "curv_mid": -2.40,
+        "curv_scale": 0.60,
+        "po_mid": 1.016,
+        "po_scale": 0.012,
+        "rank_mid": 2.34,
+        "rank_scale": 0.20,
+        "top5_mid": 0.515,
+        "top5_scale": 0.042,
+        "weights": (0.28, 0.28, 0.24, 0.20),
+    },
+    "text_tr_15b": {
+        "bino_mid": 1.020,
+        "bino_scale": 0.035,
+        "curv_mid": -0.15,
+        "curv_scale": 0.75,
+        "po_mid": 0.978,
+        "po_scale": 0.016,
+        "rank_mid": 2.30,
+        "rank_scale": 0.22,
+        "top5_mid": 0.545,
+        "top5_scale": 0.048,
         "weights": (0.28, 0.28, 0.24, 0.20),
     },
 }
@@ -80,25 +136,42 @@ def calibrate_dual_lm_signals(
     curvature_d: float,
     mean_log_rank: float,
     top5_hit_rate: float,
+    po_nll_ratio: Optional[float] = None,
 ) -> dict:
-    """Convert raw 3-signal dual-LM telemetry into calibrated sub-probabilities and combined neural %."""
-    cal = DOMAIN_CALIBRATION.get(domain_key, DOMAIN_CALIBRATION["text_05b"])
+    """Convert dual-LM telemetry into calibrated sub-probabilities and combined neural %."""
+    cal = DOMAIN_CALIBRATION.get(domain_key, DOMAIN_CALIBRATION["text_en_05b"])
     p_bino = linear_prob(binoculars_ratio, cal["bino_mid"], cal["bino_scale"], higher_is_ai=False)
     p_curv = linear_prob(curvature_d, cal["curv_mid"], cal["curv_scale"], higher_is_ai=True)
     p_rank = linear_prob(mean_log_rank, cal["rank_mid"], cal["rank_scale"], higher_is_ai=False)
     p_top5 = linear_prob(top5_hit_rate, cal["top5_mid"], cal["top5_scale"], higher_is_ai=True)
 
-    wb, wc, wr, wt = cal["weights"]
-    neural_pct = wb * p_bino + wc * p_curv + wr * p_rank + wt * p_top5
+    components = {
+        "binoculars_ai_pct": round(p_bino, 1),
+        "curvature_ai_pct": round(p_curv, 1),
+        "log_rank_ai_pct": round(p_rank, 1),
+        "top5_ai_pct": round(p_top5, 1),
+    }
+
+    if po_nll_ratio is not None and "po_mid" in cal:
+        p_po = linear_prob(po_nll_ratio, cal["po_mid"], cal["po_scale"], higher_is_ai=False)
+        components["rlhf_alignment_ai_pct"] = round(p_po, 1)
+        structural_rlhf = 0.34 * p_bino + 0.33 * p_curv + 0.33 * p_po
+        lexical_pred = 0.65 * p_rank + 0.35 * p_top5
+        neural_pct = 0.72 * structural_rlhf + 0.28 * lexical_pred
+        # Prevent domain-specific technical vocabulary (e.g., Claude/Gemini whitepapers) from masking strong RLHF structure
+        if structural_rlhf >= 68.0:
+            neural_pct = max(neural_pct, 0.88 * structural_rlhf + 0.12 * lexical_pred)
+        # Conversely catch classic generic GPT essays with high lexical predictability
+        elif p_rank >= 75.0 and p_curv >= 24.0:
+            neural_pct = max(neural_pct, 0.44 * structural_rlhf + 0.56 * lexical_pred)
+    else:
+        wb, wc, wr, wt = cal["weights"]
+        neural_pct = wb * p_bino + wc * p_curv + wr * p_rank + wt * p_top5
+
     neural_pct = max(0.0, min(100.0, neural_pct))
     return {
         "neural_score": round(neural_pct, 1),
-        "components": {
-            "binoculars_ai_pct": round(p_bino, 1),
-            "curvature_ai_pct": round(p_curv, 1),
-            "log_rank_ai_pct": round(p_rank, 1),
-            "top5_ai_pct": round(p_top5, 1),
-        },
+        "components": components,
         "calibration_profile": domain_key,
     }
 
@@ -114,14 +187,15 @@ def token_ai_likelihoods(
     """Per-token [0.0, 1.0] AI likelihood array for line-by-line or section heatmaps."""
     import numpy as np
 
-    cal = DOMAIN_CALIBRATION.get(domain_key, DOMAIN_CALIBRATION["text_05b"])
+    cal = DOMAIN_CALIBRATION.get(domain_key, DOMAIN_CALIBRATION["text_en_05b"])
     eps = 1e-6
     tok_bino = obs_nll / np.maximum(xppl, eps)
     tok_z = (perf_logp_true - perf_mu) / np.sqrt(np.maximum(perf_var, 1e-4))
+    tok_curv_center = cal["curv_mid"] / 10.0 if domain_key.startswith("text") else 0.30
 
     # Smooth per-token logistic combination (token-level variance is wider than sequence-level)
     z_bino = -(tok_bino - cal["bino_mid"]) / (cal["bino_scale"] * 3.2)
-    z_curv = (tok_z - 0.30) / 0.85
+    z_curv = (tok_z - tok_curv_center) / 0.75
     z = np.clip(0.50 * z_bino + 0.50 * z_curv, -20.0, 20.0)
     return 1.0 / (1.0 + np.exp(-z))
 

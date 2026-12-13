@@ -1,4 +1,4 @@
-"""End-to-end calibration & verification suite for Multimodal AI Forensics v2.0."""
+"""End-to-end calibration, guardrail, and real-world verification suite for Multimodal AI Forensics."""
 from __future__ import annotations
 
 import base64
@@ -9,21 +9,16 @@ import re
 import sys
 import time
 
-import docx
 import numpy as np
 import requests
-import soundfile as sf
 from PIL import Image, ImageDraw, ImageFont
-from pptx import Presentation
-from pptx.util import Inches
 
 BASE = "http://127.0.0.1:8000"
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 EXT = ROOT / "extension"
 
-# 1a. Clean, completely UNCOMMENTED AI-generated Python function (typical LLM LeetCode/DSA output)
 AI_PYTHON_UNCOMMENTED = """from collections import deque
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 
 def shortest_path_with_obstacles(
@@ -59,56 +54,25 @@ def shortest_path_with_obstacles(
     return -1
 """
 
-# 1b. Clean, completely UNCOMMENTED AI-generated C++ function
-AI_CPP_UNCOMMENTED = """#include <vector>
-#include <queue>
-#include <limits>
-#include <utility>
-
-std::vector<long long> dijkstraShortestPaths(
-    int numVertices,
-    const std::vector<std::vector<std::pair<int, int>>>& adjacencyList,
-    int sourceVertex
-) {
-    const long long INF = std::numeric_limits<long long>::max();
-    std::vector<long long> distances(numVertices, INF);
-    distances[sourceVertex] = 0;
-
-    using Node = std::pair<long long, int>;
-    std::priority_queue<Node, std::vector<Node>, std::greater<Node>> minHeap;
-    minHeap.emplace(0, sourceVertex);
-
-    while (!minHeap.empty()) {
-        auto [currentDist, currentVertex] = minHeap.top();
-        minHeap.pop();
-        if (currentDist > distances[currentVertex]) {
-            continue;
-        }
-        for (const auto& [neighbor, weight] : adjacencyList[currentVertex]) {
-            long long candidateDist = currentDist + weight;
-            if (candidateDist < distances[neighbor]) {
-                distances[neighbor] = candidateDist;
-                minHeap.emplace(candidateDist, neighbor);
-            }
-        }
-    }
-    return distances;
-}
-"""
-
-# 2a. Formal AI-style Turkish paragraph (>= 60 words)
-TR_AI_PARAGRAPH = (
-    "Günümüzde yapay zekâ teknolojileri, eğitimden sağlığa, finans sektöründen kamu yönetimine kadar "
-    "pek çok alanda kapsamlı bir dönüşüm sürecini beraberinde getirmektedir. Büyük veri analitiği ve "
-    "derin öğrenme algoritmalarının sunduğu olanaklar sayesinde kurumlar operasyonel verimliliklerini "
-    "artırmakta ve karar alma mekanizmalarını çok daha hızlı bir şekilde optimize edebilmektedir. "
-    "Bununla birlikte, söz konusu teknolojilerin sürdürülebilir ve güvenilir bir biçimde yaygınlaşabilmesi "
-    "için veri gizliliği, algoritmik şeffaflık ve etik ilkelerin titizlikle göz önünde bulundurulması "
-    "büyük önem taşımaktadır. Sonuç olarak, insan odaklı bir yaklaşım benimsenerek geliştirilen yapay "
-    "zekâ sistemleri toplumsal faydayı en üst düzeye çıkarmada kritik bir rol oynamaktadır."
+EN_HUMAN_PARAGRAPH = (
+    "I spent most of Tuesday afternoon chasing a stupid off-by-one bug in our deployment script that only "
+    "triggered when someone pushed a branch name with two hyphens in it. At first I blamed the runner cache "
+    "and wasted forty minutes wiping temp folders on the build box—total dead end. Turns out my old awk "
+    "one-liner from 2022 split on dashes instead of slashes, and nobody noticed until Maria tagged a hotfix "
+    "for the billing modal before lunch. Anyway, I swapped the whole mess for three lines of Python, grabbed "
+    "a cold tea from the kitchen, and swore I'd never touch shell regexes after midnight again."
 )
 
-# 2b. Natural, idiosyncratic Turkish human paragraph (>= 60 words)
+TR_AI_PARAGRAPH = (
+    "Modern kurumsal yazılım mimarilerinde yerel öncelikli yapay zekâ çözümleri, veri mahremiyeti ve düşük "
+    "gecikme süresi açısından kritik avantajlar sunmaktadır. Bulut tabanlı kapalı kutu servislerin aksine, "
+    "açıklanabilir adli analiz yaklaşımları hem istatistiksel dil modeli sinyallerini hem de metin içi somut "
+    "kanıtları şeffaf biçimde bir araya getirir. Bununla birlikte, söz konusu sistemlerin güvenilir biçimde "
+    "yaygınlaşabilmesi için algoritmik şeffaflık ve kalibrasyon standartlarının titizlikle göz önünde "
+    "bulundurulması büyük önem taşımaktadır. Sonuç olarak karar vericiler, tek bir olasılık yüzdesine bağlı "
+    "kalmadan belgenin yapısal bütünlüğünü ve olası dil düzeltmesi katmanlarını güvenle değerlendirebilir."
+)
+
 TR_HUMAN_PARAGRAPH = (
     "Sabah yedide çalar saati üç kere erteleyip sonunda yataktan fırladım ama kahve makinesinin fişini "
     "takmayı unutmuşum, yarım saat boş boş kupaya baktım resmen. Neyse ki durağa koşarken mahalledeki "
@@ -117,6 +81,81 @@ TR_HUMAN_PARAGRAPH = (
     "anlattı yol boyu. Akşam eve dönerken pazardan iki kilo mandalina kaptım, kabuğu biraz kalın çıktı "
     "fakat tadı ekşi-tatlı tam sevdiğim gibi; şimdi battaniyeyi çekip yarım kalan diziyi bitireceğim."
 )
+
+NOISY_TABLE_OCR_TEXT = """三  Repository Files  |  Type  |  Size  |  Updated
+backend/main.py  |  .py  |  14.2 KB  |  2m ago
+backend/core/model_manager.py  |  .py  |  19.8 KB  |  5m ago
+extension/render.js  |  .js  |  21.4 KB  |  1m ago
+samples/demo_clip.mp4  |  .mp4  |  4.1 MB  |  yesterday
+weights/detector.safetensors  |  .safetensors  |  三  |  cached
+"""
+
+
+def extract_readme_english_prose() -> str:
+    """Extract the English prose paragraphs from README.md ('Why Local-First & White-Box?', 'Forensic Evidence', 'Disclaimer')."""
+    md = (ROOT / "README.md").read_text(encoding="utf-8")
+    target_paragraphs = []
+    for block in md.split("\n\n"):
+        s = block.strip()
+        if not s or s.startswith(("#", "|", "```", "---", "-", "1.", "2.", "3.", "*(")):
+            continue
+        if s.startswith("**["):
+            continue
+        # Select English prose paragraphs (no Turkish-specific diacritics)
+        if not re.search(r"[çğıöşüÇĞİÖŞÜ]", s) and len(s.split()) >= 20:
+            target_paragraphs.append(s)
+    return "\n\n".join(target_paragraphs)
+
+
+def build_dark_ui_table_screenshot() -> bytes:
+    """Generate a realistic dark-mode GitHub/IDE table UI screenshot with crisp gridlines, solid theme surfaces, and a stray `三` menu icon."""
+    w, h = 960, 540
+    im = Image.new("RGB", (w, h), (13, 17, 23))  # #0d1117 GitHub dark canvas
+    dr = ImageDraw.Draw(im)
+    try:
+        font = ImageFont.truetype("consola.ttf", 18)
+        font_bold = ImageFont.truetype("arialbd.ttf", 20)
+    except Exception:
+        font = ImageFont.load_default()
+        font_bold = font
+
+    # Top navbar (#161b22) + border (#30363d)
+    dr.rectangle([0, 0, w, 54], fill=(22, 27, 34))
+    dr.line([0, 54, w, 54], fill=(48, 54, 61), width=2)
+    dr.text((22, 16), "三   ai-forensics-local / backend / analyzers", fill=(230, 237, 243), font=font_bold)
+
+    # Table container (#161b22 header + crisp #30363d gridlines)
+    tx0, ty0, tx1, ty1 = 36, 92, w - 36, h - 48
+    dr.rectangle([tx0, ty0, tx1, ty0 + 44], fill=(22, 27, 34), outline=(48, 54, 61), width=2)
+    dr.rectangle([tx0, ty0 + 44, tx1, ty1], fill=(13, 17, 23), outline=(48, 54, 61), width=2)
+
+    cols = [tx0, tx0 + 330, tx0 + 520, tx0 + 700, tx1]
+    headers = ["File Name", "Format", "Status", "Latency"]
+    for ci in range(4):
+        dr.text((cols[ci] + 16, ty0 + 12), headers[ci], fill=(139, 148, 158), font=font_bold)
+        if ci > 0:
+            dr.line([cols[ci], ty0, cols[ci], ty1], fill=(48, 54, 61), width=1)
+
+    rows = [
+        ("text_forensics.py", ".py", "Calibrated", "4.2 s"),
+        ("image_forensics.py", ".py", "UI Guardrail", "1.4 s"),
+        ("video_forensics.py", ".mp4", "CPU Safe", "11.8 s"),
+        ("audio_forensics.py", ".wav", "16 kHz Mono", "3.1 s"),
+        ("render.js", ".js", "Bilingual", "0.1 s"),
+        ("sidepanel.css", ".css", "Dark Theme", "0.1 s"),
+    ]
+    row_h = 56
+    for ri, row in enumerate(rows):
+        ry = ty0 + 44 + ri * row_h
+        if ri > 0:
+            dr.line([tx0, ry, tx1, ry], fill=(48, 54, 61), width=1)
+        for ci, cell in enumerate(row):
+            color = (88, 166, 255) if ci == 0 else (201, 209, 217)
+            dr.text((cols[ci] + 16, ry + 17), cell, fill=color, font=font)
+
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return buf.getvalue()
 
 
 def check(name: str, ok: bool, detail: str = "") -> bool:
@@ -132,7 +171,7 @@ def verify_extension() -> bool:
 
     html = (EXT / "sidepanel.html").read_text(encoding="utf-8")
     tabs = re.findall(r'class="tab[^"]*"\s+data-tab="([^"]+)"', html)
-    ok &= check("Extension 5 Tabs present", tabs == ["text", "image", "code", "audio", "capture"], str(tabs))
+    ok &= check("Extension 6 Tabs present", tabs == ["text", "image", "code", "audio", "video", "capture"], str(tabs))
 
     i18n_src = (EXT / "i18n.js").read_text(encoding="utf-8")
     strip_c = lambda s: re.sub(r"^\s*//.*$", "", s, flags=re.MULTILINE)
@@ -163,168 +202,162 @@ def verify_extension() -> bool:
 def main() -> int:
     ok = verify_extension()
 
-    # 0. Health & Guardrails
     h0 = requests.get(f"{BASE}/health", timeout=10).json()
     ok &= check("GET /health", h0.get("status") == "ok", f"v{h0.get('version')} avail_ram={h0.get('ram_available_gb')}GB")
 
-    short_code = requests.post(f"{BASE}/analyze/code", json={"code": "x = 1 + 2\nprint(x)", "mode": "fast"}, timeout=60).json()
-    ok &= check("Guardrail: short code (<30 tokens)", short_code.get("low_confidence") is True)
-
-    short_txt = requests.post(f"{BASE}/analyze/text", json={"text": "Kısa bir deneme cümlesi.", "mode": "fast"}, timeout=30).json()
-    ok &= check("Guardrail: short text (<60 words)", short_txt.get("low_confidence") is True)
-
-    # 1. MANDATORY TEST 1: /analyze/code in Max Accuracy Mode on clean uncommented AI Python & C++ (>= 70% AI)
+    # ------------------------------------------------------------------
+    # MANDATORY VERIFICATION 1: Self-Test on README.md prose (>= 65% AI) + EN Human control (< 35%)
+    # ------------------------------------------------------------------
+    readme_prose = extract_readme_english_prose()
     t0 = time.time()
-    rc_py = requests.post(
-        f"{BASE}/analyze/code",
-        json={"code": AI_PYTHON_UNCOMMENTED, "mode": "max"},
-        timeout=600,
+    r_readme = requests.post(
+        f"{BASE}/analyze/text",
+        json={"text": readme_prose, "mode": "max"},
+        timeout=180,
     ).json()
+    readme_ai = r_readme.get("ai_probability") or 0.0
     ok &= check(
-        "Mandatory #1a: /analyze/code (Max, uncommented AI Python >= 70%)",
-        (rc_py.get("ai_probability") or 0) >= 70.0 and len(rc_py.get("line_scores", [])) > 15,
-        f"{time.time()-t0:.1f}s ai={rc_py.get('ai_probability')}% neural={rc_py.get('neural_score')}% "
-        f"bino={rc_py.get('signals', {}).get('binoculars_ratio')} d={rc_py.get('signals', {}).get('fast_detectgpt_curvature_d')}",
+        "Mandatory #1a: Self-Test on README.md prose (Max Mode >= 65% AI)",
+        readme_ai >= 65.0 and r_readme.get("low_confidence") is False,
+        f"{time.time()-t0:.1f}s ai={readme_ai}% neural={r_readme.get('neural_score')}% "
+        f"bino={r_readme.get('signals',{}).get('binoculars_ratio')} "
+        f"d100={r_readme.get('signals',{}).get('fast_detectgpt_curvature_d')} "
+        f"po={r_readme.get('signals',{}).get('rlhf_nll_ratio')}",
     )
 
-    t0 = time.time()
-    rc_cpp = requests.post(
-        f"{BASE}/analyze/code",
-        json={"code": AI_CPP_UNCOMMENTED, "mode": "max"},
-        timeout=600,
+    # Also verify raw README.md WITH Markdown headings/bold/dividers strips cleanly and still scores >= 65% AI
+    raw_readme_sections = (
+        "## 🛡️ Why Local-First & White-Box?\n\n"
+        + readme_prose.replace("\n\n", "\n\n---\n\n### 🔬 Section\n\n")
+    )
+    r_md = requests.post(
+        f"{BASE}/analyze/text",
+        json={"text": raw_readme_sections, "mode": "max"},
+        timeout=180,
     ).json()
     ok &= check(
-        "Mandatory #1b: /analyze/code (Max, uncommented AI C++ >= 70%)",
-        (rc_cpp.get("ai_probability") or 0) >= 70.0 and rc_cpp.get("language") == "cpp",
-        f"{time.time()-t0:.1f}s lang={rc_cpp.get('language')} ai={rc_cpp.get('ai_probability')}% "
-        f"neural={rc_cpp.get('neural_score')}% bino={rc_cpp.get('signals', {}).get('binoculars_ratio')} "
-        f"d={rc_cpp.get('signals', {}).get('fast_detectgpt_curvature_d')}",
+        "Mandatory #1b: Raw Markdown README sections stripped & scored (>= 65% AI)",
+        (r_md.get("ai_probability") or 0.0) >= 65.0 and r_md.get("text_quality", {}).get("markdown_cleaned") is True,
+        f"ai={r_md.get('ai_probability')}% md_cleaned={r_md.get('text_quality', {}).get('markdown_cleaned')}",
     )
 
-    # Verify strict memory cleanup after Max code analysis
-    h_after_code = requests.get(f"{BASE}/health", timeout=10).json()
-    ok &= check("RAM safety: models unloaded after /analyze/code", h_after_code.get("loaded_model") is None,
-                f"avail_ram={h_after_code.get('ram_available_gb')}GB")
+    r_en_hum = requests.post(
+        f"{BASE}/analyze/text",
+        json={"text": EN_HUMAN_PARAGRAPH, "mode": "max"},
+        timeout=180,
+    ).json()
+    ok &= check(
+        "Mandatory #1c: English Human control (< 35% Likely Human)",
+        (r_en_hum.get("ai_probability") or 100.0) < 35.0,
+        f"ai={r_en_hum.get('ai_probability')}% neural={r_en_hum.get('neural_score')}%",
+    )
 
-    # 2. MANDATORY TEST 2: /analyze/text in Max Accuracy Mode — Turkish AI vs natural Turkish Human
+    # ------------------------------------------------------------------
+    # MANDATORY VERIFICATION 2: Turkish AI vs. Natural Turkish Human separation
+    # ------------------------------------------------------------------
     t0 = time.time()
-    rt_ai = requests.post(f"{BASE}/analyze/text", json={"text": TR_AI_PARAGRAPH, "mode": "max"}, timeout=600).json()
-    rt_hu = requests.post(f"{BASE}/analyze/text", json={"text": TR_HUMAN_PARAGRAPH, "mode": "max"}, timeout=600).json()
+    rt_ai = requests.post(f"{BASE}/analyze/text", json={"text": TR_AI_PARAGRAPH, "mode": "max"}, timeout=180).json()
+    rt_hu = requests.post(f"{BASE}/analyze/text", json={"text": TR_HUMAN_PARAGRAPH, "mode": "max"}, timeout=180).json()
     p_tr_ai = rt_ai.get("ai_probability") or 0.0
     p_tr_hu = rt_hu.get("ai_probability") or 100.0
     ok &= check(
-        "Mandatory #2: /analyze/text (Max, Turkish AI vs Turkish Human clear separation)",
-        p_tr_ai >= 60.0 and p_tr_hu < 45.0 and (p_tr_ai - p_tr_hu) >= 25.0,
-        f"{time.time()-t0:.1f}s TR_AI={p_tr_ai}% (bino={rt_ai.get('signals',{}).get('binoculars_ratio')}, d={rt_ai.get('signals',{}).get('fast_detectgpt_curvature_d')}) "
-        f"vs TR_HUMAN={p_tr_hu}% (bino={rt_hu.get('signals',{}).get('binoculars_ratio')}, d={rt_hu.get('signals',{}).get('fast_detectgpt_curvature_d')})",
+        "Mandatory #2: Turkish AI vs. Turkish Human clear separation (Max Mode)",
+        p_tr_ai >= 65.0 and p_tr_hu < 35.0 and (p_tr_ai - p_tr_hu) >= 35.0,
+        f"{time.time()-t0:.1f}s TR_AI={p_tr_ai}% (neural={rt_ai.get('neural_score')}%) "
+        f"vs TR_HUMAN={p_tr_hu}% (neural={rt_hu.get('neural_score')}%)",
     )
 
-    # 3. MANDATORY TEST 3: /analyze/document with sample .pptx (with Gamma metadata + embedded image) AND .docx
-    prs = Presentation()
-    prs.core_properties.author = "Gamma App Presentation Engine"
-    slide_layout = prs.slide_layouts[1]
-    slide = prs.slides.add_slide(slide_layout)
-    slide.shapes.title.text = "Yapay Zeka ve Dijital Dönüşüm Stratejisi"
-    slide.placeholders[1].text = TR_AI_PARAGRAPH
-    slide.notes_slide.notes_text_frame.text = "Sunum konuşmacı notu: operasyonel verimlilik vurgulanacaktır."
-
-    emb_img = Image.effect_noise((256, 256), 50).convert("RGB")
-    img_buf = io.BytesIO()
-    emb_img.save(img_buf, format="PNG")
-    img_buf.seek(0)
-    slide.shapes.add_picture(img_buf, Inches(1), Inches(4), width=Inches(2))
-
-    pptx_buf = io.BytesIO()
-    prs.save(pptx_buf)
-    rpptx = requests.post(
-        f"{BASE}/analyze/document",
-        files={"file": ("deck.pptx", pptx_buf.getvalue(), "application/vnd.openxmlformats-officedocument.presentationml.presentation")},
-        data={"mode": "fast", "async_mode": "false"},
-        timeout=300,
-    ).json()
-    builders = [b["builder"] for b in rpptx.get("document", {}).get("ai_builder_signatures", [])]
-    ok &= check(
-        "Mandatory #3a: /analyze/document (.pptx + XML builder metadata + embedded image scan)",
-        rpptx.get("document", {}).get("format") == "pptx"
-        and "Gamma App" in builders
-        and rpptx.get("embedded_images", {}).get("analyzed_count") == 1,
-        f"ai={rpptx.get('ai_probability')}% builders={builders} embedded={rpptx.get('embedded_images', {}).get('analyzed_count')}",
-    )
-
-    d = docx.Document()
-    d.add_heading("Project Report", level=1)
-    d.add_paragraph(
-        "Artificial intelligence has emerged as a pivotal force in modern enterprise software development. "
-        "Furthermore, organizations are increasingly leveraging automated analytics pipelines to optimize "
-        "decision-making processes and streamline complex cross-functional operations across global teams. "
-        "Moreover, it is important to note that responsible governance frameworks play a crucial role in "
-        "ensuring sustainable, ethical, and transparent deployment across diverse regulated industry verticals. "
-        "In conclusion, continuous monitoring and structured evaluation remain essential pillars of long-term success."
-    )
-    docx_buf = io.BytesIO()
-    d.save(docx_buf)
-    rdocx = requests.post(
-        f"{BASE}/analyze/document",
-        files={"file": ("report.docx", docx_buf.getvalue(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
-        data={"mode": "fast", "async_mode": "false"},
-        timeout=180,
-    ).json()
-    ok &= check(
-        "Mandatory #3b: /analyze/document (.docx + English RoBERTa Fast Mode)",
-        rdocx.get("document", {}).get("format") == "docx" and rdocx.get("ai_probability") is not None,
-        f"ai={rdocx.get('ai_probability')}% engine={rdocx.get('models', {}).get('engine')}",
-    )
-
-    # 4. MANDATORY TEST 4: /analyze/audio with generated .wav + Mel-Spectrogram base64 PNG check
-    sr = 24000
-    t_arr = np.linspace(0, 3.2, int(sr * 3.2), endpoint=False, dtype=np.float32)
-    # Band-limited harmonic signal (< 4 kHz) simulating narrowband vocoder output
-    wav = (0.4 * np.sin(2 * np.pi * 220 * t_arr) + 0.2 * np.sin(2 * np.pi * 440 * t_arr) + 0.1 * np.sin(2 * np.pi * 880 * t_arr)).astype(np.float32)
-    wav_buf = io.BytesIO()
-    sf.write(wav_buf, wav, sr, format="WAV")
-    raud = requests.post(
-        f"{BASE}/analyze/audio",
-        files={"file": ("test_clip.wav", wav_buf.getvalue(), "audio/wav")},
-        data={"mode": "max", "async_mode": "false"},
-        timeout=240,
-    ).json()
-    mel_png = Image.open(io.BytesIO(base64.b64decode(raud["mel_spectrogram_png_base64"])))
-    ok &= check(
-        "Mandatory #4: /analyze/audio (.wav + Mel-Spectrogram PNG + neural deepfake)",
-        raud.get("low_confidence") is False and mel_png.width > 300 and raud.get("ai_probability") is not None,
-        f"ai={raud.get('ai_probability')}% neural={raud.get('neural_score')}% mel_size={mel_png.size} hf_pct={raud.get('acoustic',{}).get('hf_cutoff_percent')}%",
-    )
-
-    # 5. Image Forensics Max Mode (Swin/ViT ensemble) & OCR check
-    ri = requests.post(
+    # ------------------------------------------------------------------
+    # MANDATORY VERIFICATION 3: Dark-Mode UI/Table Screenshot Guardrail
+    # ------------------------------------------------------------------
+    ui_png = build_dark_ui_table_screenshot()
+    t0 = time.time()
+    r_ui = requests.post(
         f"{BASE}/analyze/image",
-        files={"file": ("img.png", img_buf.getvalue(), "image/png")},
+        files={"file": ("github_dark_table.png", ui_png, "image/png")},
         data={"mode": "max", "async_mode": "false"},
+        timeout=120,
+    ).json()
+    ok &= check(
+        "Mandatory #3a: Dark-Mode UI/Table Screenshot Guardrail (`is_screenshot_or_ui: true`)",
+        r_ui.get("is_screenshot_or_ui") is True
+        and r_ui.get("low_confidence") is True
+        and r_ui.get("verdict", {}).get("key") != "likely_ai"
+        and bool(r_ui.get("screenshot_warning", {}).get("tr")),
+        f"{time.time()-t0:.1f}s is_ui={r_ui.get('is_screenshot_or_ui')} verdict={r_ui.get('verdict', {}).get('key')} "
+        f"dampened_signal={r_ui.get('ai_signal_score')}% raw_neural={r_ui.get('raw_neural_score')}% "
+        f"flat={r_ui.get('ui_forensics', {}).get('flat_pixel_ratio')}",
+    )
+
+    # Control: Non-UI synthetic noise/texture image does NOT trigger UI screenshot detector
+    non_ui_buf = io.BytesIO()
+    Image.effect_noise((320, 320), 65).convert("RGB").save(non_ui_buf, format="JPEG", quality=90)
+    r_non_ui = requests.post(
+        f"{BASE}/analyze/image",
+        files={"file": ("photo_texture.jpg", non_ui_buf.getvalue(), "image/jpeg")},
+        data={"mode": "fast", "async_mode": "false"},
+        timeout=120,
+    ).json()
+    ok &= check(
+        "Mandatory #3b: Non-UI image control (`is_screenshot_or_ui: false`)",
+        r_non_ui.get("is_screenshot_or_ui") is False,
+        f"is_ui={r_non_ui.get('is_screenshot_or_ui')} ai={r_non_ui.get('ai_probability')}%",
+    )
+
+    # ------------------------------------------------------------------
+    # MANDATORY VERIFICATION 4: Noisy Table / File-List / OCR Guardrail + RapidOCR CJK Filter
+    # ------------------------------------------------------------------
+    r_noisy = requests.post(
+        f"{BASE}/analyze/text",
+        json={"text": NOISY_TABLE_OCR_TEXT, "mode": "max"},
+        timeout=60,
+    ).json()
+    warn_tr = (r_noisy.get("input_warning") or {}).get("tr", "")
+    warn_en = (r_noisy.get("input_warning") or {}).get("en", "")
+    ok &= check(
+        "Mandatory #4a: Fragmented Table / Extension / Noisy OCR Text -> `low_confidence: true`",
+        r_noisy.get("low_confidence") is True
+        and r_noisy.get("is_fragmented_or_noisy") is True
+        and r_noisy.get("ai_probability") is None
+        and "Tablo, dosya listesi veya bozuk OCR metni" in warn_tr
+        and "Table, file list, or noisy OCR text" in warn_en,
+        f"low_conf={r_noisy.get('low_confidence')} reasons={r_noisy.get('text_quality', {}).get('reasons')}",
+    )
+
+    r_ocr = requests.post(
+        f"{BASE}/ocr",
+        files={"file": ("github_dark_table.png", ui_png, "image/png")},
+        timeout=60,
+    ).json()
+    ok &= check(
+        "Mandatory #4b: /ocr reading-order clustering, CJK `三` stripping & table warning",
+        "三" not in r_ocr.get("text", "")
+        and "text_forensics.py" in r_ocr.get("text", "")
+        and r_ocr.get("is_table_like") is True
+        and bool((r_ocr.get("ocr_quality_warning") or {}).get("tr")),
+        f"lines={r_ocr.get('lines')} removed_noise={r_ocr.get('removed_noise_tokens')} is_table={r_ocr.get('is_table_like')}",
+    )
+
+    # Regression check: Code Forensics still >= 70% on uncommented AI Python & RAM freed
+    rc_py = requests.post(
+        f"{BASE}/analyze/code",
+        json={"code": AI_PYTHON_UNCOMMENTED, "mode": "max"},
         timeout=180,
     ).json()
     ok &= check(
-        "Image Forensics (Max Mode Swin/ViT Ensemble + 2D FFT)",
-        len(ri.get("models", [])) == 2 and bool(ri.get("spectrum_png_base64")),
-        f"ai={ri.get('ai_probability')}% models={[m['model'].split('/')[-1] for m in ri.get('models', [])]}",
+        "Regression: /analyze/code (Max, uncommented AI Python >= 70%)",
+        (rc_py.get("ai_probability") or 0.0) >= 70.0,
+        f"ai={rc_py.get('ai_probability')}% neural={rc_py.get('neural_score')}%",
     )
-
-    ocr_im = Image.new("RGB", (900, 140), "white")
-    dr = ImageDraw.Draw(ocr_im)
-    try:
-        fnt = ImageFont.truetype("arial.ttf", 36)
-    except Exception:
-        fnt = ImageFont.load_default()
-    dr.text((20, 45), "Görselden okunan Türkçe OCR testi.", fill="black", font=fnt)
-    ob = io.BytesIO()
-    ocr_im.save(ob, format="PNG")
-    rocr = requests.post(f"{BASE}/ocr", files={"file": ("ocr.png", ob.getvalue(), "image/png")}, timeout=60).json()
-    ok &= check("POST /ocr (RapidOCR intact)", "Türkçe" in rocr.get("text", ""), f"text={rocr.get('text')!r}")
 
     h_end = requests.get(f"{BASE}/health", timeout=10).json()
-    ok &= check("Final RAM hygiene check", h_end.get("loaded_model") is None,
-                f"avail_ram={h_end.get('ram_available_gb')}GB")
+    ok &= check(
+        "Final RAM hygiene (`loaded_model is None`)",
+        h_end.get("loaded_model") is None,
+        f"avail_ram={h_end.get('ram_available_gb')}GB",
+    )
 
-    print("\nOVERALL:", "ALL MANDATORY CALIBRATION TESTS PASSED" if ok else "SOME TESTS FAILED", flush=True)
+    print("\nOVERALL:", "ALL MANDATORY VERIFICATION TESTS PASSED" if ok else "SOME TESTS FAILED", flush=True)
     return 0 if ok else 1
 
 

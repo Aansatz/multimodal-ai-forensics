@@ -294,6 +294,13 @@ def build_token_windows(
     return wins, total_possible, sampled
 
 
+PROSE_ASSISTANT_PREFIX = (
+    "<|im_start|>system\nYou are a helpful, clear, and articulate AI assistant.<|im_end|>\n"
+    "<|im_start|>user\nPlease write a clear, well-structured text on this topic.<|im_end|>\n"
+    "<|im_start|>assistant\n"
+)
+
+
 # ----------------------------------------------------------------------------- two-pass Dual-LM forensics
 @torch.inference_mode()
 def run_dual_lm_forensics(
@@ -304,12 +311,16 @@ def run_dual_lm_forensics(
     cancelled: Optional[CancelCb] = None,
     deadline: Optional[float] = None,
     release_after: bool = True,
+    domain_key_override: Optional[str] = None,
+    use_assistant_prefix: Optional[bool] = None,
 ) -> dict:
     """Compute Binoculars + Fast-DetectGPT Curvature + Top-5 Hit Rate & Mean Log-Rank in native float32 (CPU)."""
     t0 = time.time()
     if deadline is None:
         deadline = t0 + config.ANALYSIS_TIMEOUT_SECONDS
     topk = config.LM_TOPK
+    cal_key = domain_key_override or pair.key
+    chat_cond = pair.key.startswith("text") if use_assistant_prefix is None else bool(use_assistant_prefix)
 
     with manager.inference_lock:
         try:
@@ -318,6 +329,8 @@ def run_dual_lm_forensics(
                 progress(0, 2, "loading_models")
             tok = manager.load_tokenizer(pair.observer)
             enc = tok(text, add_special_tokens=False, return_offsets_mapping=True, truncation=False)
+            pref_ids: List[int] = tok(PROSE_ASSISTANT_PREFIX, add_special_tokens=False)["input_ids"] if chat_cond else []
+            pref_len = len(pref_ids)
             ids: List[int] = enc["input_ids"]
             offsets: List[Tuple[int, int]] = enc["offset_mapping"]
             n_tokens = len(ids)
@@ -387,9 +400,15 @@ def run_dual_lm_forensics(
                 log.info("[%s] Performer Window %d/%d (tokens %d..%d)...", perf_short, wi + 1, n_win, s, e)
                 if progress:
                     progress(n_win + wi, total_steps, "performer_pass")
-                x = torch.tensor([ids[s:e]], dtype=torch.long, device=perf_device)
-                logits = perf_res.model(x).logits[0, :-1].float()
-                labels = x[0, 1:]
+                win_ids = ids[s:e]
+                if pref_len > 0:
+                    x = torch.tensor([pref_ids + win_ids], dtype=torch.long, device=perf_device)
+                    logits = perf_res.model(x).logits[0, pref_len : pref_len + len(win_ids) - 1].float()
+                    labels = torch.tensor(win_ids[1:], dtype=torch.long, device=perf_device)
+                else:
+                    x = torch.tensor([win_ids], dtype=torch.long, device=perf_device)
+                    logits = perf_res.model(x).logits[0, :-1].float()
+                    labels = x[0, 1:]
 
                 logp = torch.log_softmax(logits, dim=-1)
                 true_lp = logp.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
@@ -428,11 +447,16 @@ def run_dual_lm_forensics(
                 sum_log_rank[s + 1 : e] += w_lrank
                 cnt[s + 1 : e] += 1.0
 
+                w_n_eval = max(1, len(w_lp))
                 w_bino = float(w_obs_nll.mean() / max(1e-6, w_xppl.mean()))
-                w_curv = float((w_lp - w_mu).sum() / math.sqrt(max(1e-6, float(w_var.sum()))))
+                w_raw_curv = float((w_lp - w_mu).sum() / math.sqrt(max(1e-6, float(w_var.sum()))))
+                w_curv = w_raw_curv * math.sqrt(100.0 / w_n_eval) if chat_cond else w_raw_curv
+                w_po = float((-w_lp).mean() / max(1e-6, w_obs_nll.mean())) if chat_cond else None
                 w_mlr = float(w_lrank.mean())
                 w_t5 = float(w_top5.mean())
-                w_cal = calibration.calibrate_dual_lm_signals(pair.key, w_bino, w_curv, w_mlr, w_t5)
+                w_cal = calibration.calibrate_dual_lm_signals(
+                    cal_key, w_bino, w_curv, w_mlr, w_t5, po_nll_ratio=w_po
+                )
 
                 c0, c1 = offsets[s][0], offsets[e - 1][1]
                 window_reports.append({
@@ -471,20 +495,24 @@ def run_dual_lm_forensics(
             top5_tok[seen] = sum_top5[seen] / cnt[seen]
             lrank_tok[seen] = sum_log_rank[seen] / cnt[seen]
 
+            n_seen_toks = max(1, int(seen.sum()))
             mean_obs_nll = float(obs_nll_tok[seen].mean())
+            mean_perf_nll = float((-lp_tok[seen]).mean())
             mean_xppl = float(xppl_tok[seen].mean())
             binoculars_ratio = mean_obs_nll / max(1e-6, mean_xppl)
-            curvature_d = float((lp_tok[seen] - mu_tok[seen]).sum() / math.sqrt(max(1e-6, float(var_tok[seen].sum()))))
+            raw_curvature_d = float((lp_tok[seen] - mu_tok[seen]).sum() / math.sqrt(max(1e-6, float(var_tok[seen].sum()))))
+            curvature_d = raw_curvature_d * math.sqrt(100.0 / n_seen_toks) if chat_cond else raw_curvature_d
+            po_nll_ratio = (mean_perf_nll / max(1e-6, mean_obs_nll)) if chat_cond else None
             top5_hit_rate = float(top5_tok[seen].mean())
             mean_log_rank = float(lrank_tok[seen].mean())
 
             cal = calibration.calibrate_dual_lm_signals(
-                pair.key, binoculars_ratio, curvature_d, mean_log_rank, top5_hit_rate
+                cal_key, binoculars_ratio, curvature_d, mean_log_rank, top5_hit_rate, po_nll_ratio=po_nll_ratio
             )
 
             tok_ai = np.full(n_tokens, cal["neural_score"] / 100.0, dtype=np.float64)
             tok_ai[seen] = calibration.token_ai_likelihoods(
-                pair.key,
+                cal_key,
                 obs_nll_tok[seen],
                 xppl_tok[seen],
                 lp_tok[seen],
@@ -494,9 +522,21 @@ def run_dual_lm_forensics(
 
             elapsed = round(time.time() - t0, 2)
             log.info(
-                "Dual-LM finished in %.2fs (%d/%d windows, dtype=%s): bino=%.4f d=%+.2f neural=%.1f%%",
-                elapsed, n_win, total_possible_windows, perf_dtype, binoculars_ratio, curvature_d, cal["neural_score"],
+                "Dual-LM finished in %.2fs (%d/%d windows, dtype=%s, profile=%s): bino=%.4f d=%+.2f neural=%.1f%%",
+                elapsed, n_win, total_possible_windows, perf_dtype, cal_key, binoculars_ratio, curvature_d, cal["neural_score"],
             )
+
+            sig_payload = {
+                "binoculars_ratio": round(binoculars_ratio, 4),
+                "observer_log_ppl": round(mean_obs_nll, 4),
+                "performer_log_ppl": round(mean_perf_nll, 4),
+                "cross_log_ppl": round(mean_xppl, 4),
+                "fast_detectgpt_curvature_d": round(curvature_d, 4),
+                "top5_token_hit_rate": round(top5_hit_rate, 4),
+                "mean_log_rank": round(mean_log_rank, 4),
+            }
+            if po_nll_ratio is not None:
+                sig_payload["rlhf_nll_ratio"] = round(po_nll_ratio, 4)
 
             return {
                 "n_tokens": n_tokens,
@@ -508,14 +548,7 @@ def run_dual_lm_forensics(
                 "windows": window_reports,
                 "token_ai_likelihood": tok_ai,
                 "token_seen": seen,
-                "signals": {
-                    "binoculars_ratio": round(binoculars_ratio, 4),
-                    "observer_log_ppl": round(mean_obs_nll, 4),
-                    "cross_log_ppl": round(mean_xppl, 4),
-                    "fast_detectgpt_curvature_d": round(curvature_d, 4),
-                    "top5_token_hit_rate": round(top5_hit_rate, 4),
-                    "mean_log_rank": round(mean_log_rank, 4),
-                },
+                "signals": sig_payload,
                 "calibration": cal,
                 "models": {
                     "observer": pair.observer,

@@ -1,81 +1,71 @@
-# Multimodal AI Forensics — Local Server & Chrome Extension Edition
+# 🔍 Multimodal AI Forensics & Transparency (Local-First • TR / EN)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-green.svg)](https://www.python.org/)
-[![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688.svg)](https://fastapi.tiangolo.com/)
-[![Chrome Extension](https://img.shields.io/badge/Extension-Manifest%20V3-4285F4.svg)](https://developer.chrome.com/docs/extensions/mv3/)
-
-**Multimodal AI Forensics** is a local-first, white-box AI detection and transparency suite designed to analyze **Documents & Text (including LaTeX/Overleaf), Images, Multi-Language Source Code, Audio, Video, and Live Screen Captures (OCR)** directly on your machine—with zero cloud uploads and zero API costs.
-
-> **Repository Scope Notice:**  
-> This repository contains the **Local Backend Server (FastAPI) + Chrome Extension (Manifest V3)** edition. All neural models and forensic pipelines run locally on `127.0.0.1:8000` for maximum privacy. The standalone / cloud-backed **Desktop & Mobile Application** edition will be developed and maintained in a separate repository.
+**[TR]** Tamamen yerel çalışan (**127.0.0.1:8000**, dış sunucuya veri göndermez), kalibre nöral modeller (**%85 Nöral Sinyal + %15 Adli / Stilometri Füzyonu**) üzerine kurulu **Python FastAPI** sunucusu ve **Chrome Eklentisi (Manifest V3 – Side Panel)**.  
+**[EN]** A 100% local-first (**127.0.0.1:8000**, zero cloud data upload) multimodal AI detection & explainable forensics suite powered by a **Python FastAPI** backend and a **Chrome Extension (Manifest V3 – Side Panel)** with instant **TR | EN** language switching.
 
 ---
 
-## Why Local-First & White-Box?
+## 🛡️ Why Local-First & White-Box? / Neden Yerel ve Açıklanabilir?
 
-Most commercial AI detectors are cloud-based black boxes that upload your unpublished papers, proprietary code, or private media to third-party servers and return a single unexplained percentage. **Multimodal AI Forensics** takes a different approach:
+Most commercial AI detectors operate as opaque cloud black boxes that upload sensitive manuscripts, proprietary source code, and confidential student submissions to external third-party servers while returning an unexplained single percentage score. By contrast, this platform executes every neural language model, vision transformer, and acoustic deepfake classifier locally on your own hardware, ensuring complete data sovereignty, reproducible white-box telemetry, and zero external network leakage.
 
-* **100% Local & Private:** Your files never leave your computer. Ideal for unpublished academic manuscripts, thesis drafts, competition reports, and proprietary codebases.
-* **White-Box Forensic Evidence:** Instead of an opaque score, the system provides concrete mathematical and linguistic evidence—quoted page-numbered clues, section heatmaps, 2D FFT frequency spectra, Mel-Spectrograms, and line-by-line code surprisal heatmaps.
-* **Calibrated Fusion Architecture:** In **Max Accuracy** mode, every modality prioritizes calibrated neural networks (**85% weight**) supported by forensic/stylometric analysis (**15% weight**), protected by short-input `low_confidence` guardrails.
+Çoğu ticari yapay zekâ tespit aracı; hassas akademik makaleleri, kurumsal kaynak kodlarını ve kişisel belgeleri üçüncü taraf bulut sunucularına yükleyen kapalı kutu servisler olarak çalışır. Bu platform ise tüm nöral dil modellerini, görsel dönüştürücüleri ve akustik deepfake sınıflandırıcılarını doğrudan kendi bilgisayarınızda çalıştırarak tam veri mahremiyeti ve şeffaf matematiksel metrikler sunar.
 
----
+## 🔬 Forensic Evidence / Açıklanabilir Adli Kanıtlar
 
-## Core Modules & Capabilities
+Rather than asking reviewers to blindly trust a single probability number, the forensic engine extracts verifiable, page-numbered linguistic evidence from both sides of the hypothesis. Specifically, it pinpoints formulaic LLM polishing clichés alongside organic human revision artifacts—such as truncated word-stem stutters, near-duplicate draft sentences, and manual citation inconsistencies—accurately distinguishing fully synthetic text from human-authored research edited for language clarity.
 
-The Chrome Side Panel provides a bilingual (**TR | EN**) dark-mode interface with **Fast Mode** (quick probability estimate) and **Max Accuracy Mode** (deep neural + forensic analysis) across 6 tabs:
-
-| Module | Supported Formats | Primary Neural Engine | Forensic & Visual Evidence |
-| :--- | :--- | :--- | :--- |
-| **📄 Document & Text** | `.pdf`, `.pptx`, `.docx`, `.txt`, `.md`, **`.tex` (LaTeX / Overleaf)**, raw text | **Binoculars** (Cross-Perplexity) + **Fast-DetectGPT** Curvature (`Qwen2.5` Base/Instruct) & Multilingual AI-Text Classifier | **Quoted Forensic Evidence** (page-numbered AI polishing clues, human-authorship counter-evidence, style-shift diagnosis), section heatmap, XML metadata (Gamma/Canva/Tome), embedded image scanning |
-| **🖼️ Image** | `.png`, `.jpg`, `.jpeg`, `.webp` | Pretrained **ViT / CLIP** AI-Image Classifier (resilient to JPEG/WhatsApp compression) | **2D Fast Fourier Transform (FFT)** high-frequency spectrum heatmap, **EXIF / PNG / C2PA** metadata & generator signature scanner |
-| **💻 Multi-Language Code** | `.py`, `.cpp`, `.c`, `.js`, `.ts`, `.java`, `.cs`, `.go`, `.rs`, `.php`, `.rb`, `.html`, `.css`, `.sh`, `.sql`, etc. | **Code-Binoculars** (`Qwen2.5-Coder` Base/Instruct) + **Fast-DetectGPT** Curvature + Top-5 Token Hit Rate | **Line-by-Line Surprisal Heatmap**, Python **AST** analysis, universal stylometry (comment/docstring density, identifier entropy, `snake_case`/`camelCase` style-mixing) |
-| **🎙️ Audio** | `.wav`, `.mp3`, `.ogg`, `.m4a`, `.flac` | **Deepfake-audio-detection-V2** (overlapping 4s windowed peak + mean aggregation) | **Mel-Spectrogram** heatmap, high-frequency cutoff ratio (8–12 kHz neural vocoder roll-off), spectral flatness, ZCR variance |
-| **🎬 Video** | `.mp4`, `.mov`, `.webm`, `.mkv` | CPU-safe keyframe sampling (3–5 frames, downscaled to 512px) via Image Neural Engine + capped 15s Audio Deepfake Engine | Per-frame timestamp & probability breakdown, audio track summary, container metadata check (`Sora`, `Runway`, `Kling`, `Veo`, `Pika`, `Luma`, `HeyGen`, `C2PA`) |
-| **✂️ Screenshot + OCR** | Live Chrome tab region capture | **RapidOCR (ONNX)** -> routed to Image Forensics or Text/Binoculars Engine | Drag-to-select region overlay, editable OCR text confirmation step before analysis |
+Tek bir olasılık yüzdesine körü körüne güvenmek yerine adli kanıt motoru hipotezin her iki yönünden de sayfa numaralı ve tam alıntılı kanıtlar çıkarır. Belgedeki LLM akademik parlatma kalıpları ile organik insan taslak/düzeltme izlerini yan yana göstererek sıfırdan AI üretimi ile insan araştırması üzerine yapılan dil düzeltmesini (AI polishing) net biçimde ayırt eder.
 
 ---
 
-## Forensic Evidence & Calibration Standards
+## ✨ Modüller / Modules (6 Tabs)
 
-### 1. Standardized Probability Bands
-Rather than making binary claims, outputs are mapped to three calibrated bands:
-* **`0% – 35%`**: Likely Human-Authored
-* **`35% – 60%`**: Hybrid / AI-Assisted (Uncertain — e.g., human research with AI language polishing)
-* **`60% – 100%`**: Likely AI-Generated
-
-### 2. Quoted Academic & LaTeX Forensics
-For `.pdf`, `.docx`, `.pptx`, and `.tex` (LaTeX/Overleaf) documents, the built-in **Forensic Evidence Engine** strips LaTeX syntax/math environments cleanly and distinguishes between full AI generation and legitimate AI language polishing by reporting:
-* **AI & Polishing Clues:** Exact quotes with page numbers for high-frequency LLM academic phrasing.
-* **Human-Authorship Counter-Evidence:** Natural keyboard typos, duplicate words, revision copy-paste artifacts, and manual bibliography formatting inconsistencies.
-* **Style-Shift Diagnosis:** Compares Abstract/Conclusion scores against Body/Methodology sections to detect localized polishing.
-
-### 3. Data Sufficiency Guardrails
-If an input is too short to evaluate reliably (`< 60` words for text, `< 30` tokens for code, `< 2` seconds for audio), the backend explicitly returns a `low_confidence` warning instead of a misleading percentage.
+| Sekme / Tab | Endpoint | Türkçe Açıklama | English Description |
+|---|---|---|---|
+| **📄 Belge & Metin** *(Document & Text)* | `POST /analyze/text`<br>`POST /analyze/document` | Doğrudan metin, **Overleaf / LaTeX (`.tex`)**, `.pdf`, `.pptx`, `.docx`, `.txt`, `.md`. Markdown ve LaTeX temizleme, bölüm ısı haritası, gömülü görsel taraması, XML AI-sunum izleri (`Gamma`, `Tome`, `Canva`) ve sayfa numaralı **Adli Kanıtlar**. | Raw prose, **Overleaf / LaTeX (`.tex`)**, `.pdf`, `.pptx`, `.docx`, `.txt`, `.md`. Automatic Markdown & LaTeX stripping, per-section heatmap, embedded figure scanning, OOXML AI-builder metadata, and quoted **Forensic Evidence**. |
+| **🖼️ Görsel** *(Image)* | `POST /analyze/image` | Pretrained Swin/ViT dedektörleri (`Organika/sdxl-detector` + `umm-maybe/AI-image-detector`) + Dijital Ekran Görüntüsü / UI koruması + EXIF/C2PA/PNG metaverisi + 2B FFT spektrumu. | Pretrained Swin/ViT ensemble + OpenCV Digital UI/Screenshot false-positive guardrail + EXIF/C2PA/PNG provenance + 2D FFT spectrum visualizer. |
+| **💻 Kod** *(Code)* | `POST /analyze/code` | 20 uzantı (`.py`, `.cpp`, `.c`, `.h`, `.hpp`, `.js`, `.ts`, `.jsx`, `.tsx`, `.java`, `.cs`, `.go`, `.rs`, `.php`, `.rb`, `.html`, `.css`, `.tex`, `.sh`, `.sql`). `Qwen2.5-Coder` ile **Code-Binoculars**, **Fast-DetectGPT eğriliği ($d$)**, **İlk-5 token isabeti** ve **Satır Bazlı Şaşkınlık Isı Haritası**. | 20 code extensions with auto-detection. Dual-LM `Qwen2.5-Coder` computing **Code-Binoculars**, **Fast-DetectGPT curvature ($d$)**, **Top-5 hit rate & mean log-rank**, plus a **Line-by-Line Surprisal Heatmap**. |
+| **🎙️ Ses** *(Audio)* | `POST /analyze/audio` | `.wav`, `.mp3`, `.ogg`, `.m4a`, `.flac`. `MelodyMachine/Deepfake-audio-detection-V2` (4 sn pencereler) + **Mel-Spektrogram PNG** + 8–12 kHz vokoder kesilmesi, spektral düzlük ve ZCR varyansı. | `.wav`, `.mp3`, `.ogg`, `.m4a`, `.flac`. Windowed Wav2Vec2 deepfake detection + dark-UI **Mel-Spectrogram PNG** + high-frequency vocoder roll-off, spectral flatness & ZCR variance. |
+| **🎬 Video** *(Video)* | `POST /analyze/video` | `.mp4`, `.mov`, `.webm`, `.mkv` (≤ 50 MB). OpenCV ile anahtar kare örnekleme (Hızlı: 3, Maks: 5 kare, ≤512px) + ilk 15 sn 16 kHz ses deepfake analizi + `Sora`/`Runway`/`Kling`/`Pika`/`Luma`/`Veo`/`HeyGen`/`C2PA` imzaları (<45 sn CPU). | `.mp4`, `.mov`, `.webm`, `.mkv` (≤ 50 MB). Direct OpenCV keyframe seeking (3 Fast, 5 Max, ≤512px) + first-15s 16 kHz audio deepfake scan + `Sora`/`Runway`/`Kling`/`Pika`/`Luma`/`Veo`/`HeyGen`/`C2PA` container checks (<45s CPU). |
+| **✂️ Ekran + OCR** *(Screenshot + OCR)* | `POST /ocr` | Aktif sekmede bölge seçimi → görsel adli analizi veya satır sıralı & gürültü filtreli ONNX RapidOCR metin okuma → düzenlenebilir onay kutusu → metin analizi. | On-page region capture overlay → image forensics or row-ordered noise-filtered ONNX RapidOCR text extraction → editable confirmation step → neural text analysis. |
 
 ---
 
-## Project Architecture
+## ⚙️ Donanım Dostu Mimari & Kalibrasyon / Hardware-Aware Architecture
 
-```text
-multimodal-ai-forensics/
-├── backend/
-│   ├── main.py                  # FastAPI server (127.0.0.1:8000) & REST endpoints
-│   ├── core/
-│   │   ├── model_manager.py     # Memory-safe lazy loader & sequential RAM/VRAM cleanup
-│   │   ├── calibration.py       # Standardized probability mapping & guardrails
-│   │   ├── forensic_evidence.py # Quoted AI/human clues & style-shift diagnosis
-│   │   └── latex_cleaner.py     # Overleaf / .tex preprocessor
-│   ├── analyzers/               # Text/Doc, Image, Code, Audio, Video, OCR engines
-│   ├── requirements.txt         # Python dependencies
-│   └── test_api.py              # Automated endpoint & calibration verification
-├── extension/                   # Chrome Extension (Manifest V3 Side Panel)
-│   ├── manifest.json
-│   ├── sidepanel.html / .css
-│   ├── app.js / api.js / render.js / i18n.js
-│   ├── background.js / overlay.js
-│   └── icons/
-├── .gitignore
-├── LICENSE
-└── README.md
+- **CPU `torch.float32` Hız Kuralı / Native CPU `float32` Rule:** CPU üzerinde 10–20× yavaş emülasyona yol açan `bfloat16` **asla** kullanılmaz; CPU'da daima yerel AVX2 `torch.float32`, yalnızca CUDA GPU varsa `bfloat16`/`float16` seçilir.
+- **Tek-Slot Bellek Yöneticisi (`backend/core/model_manager.py`):** Aynı anda birden fazla ağır model RAM'de tutulmaz; her aşama sonrasında `del model; gc.collect()` çalıştırılır.
+- **Standart Karar Bantları / Calibrated Verdict Bands:**
+  - `0–35%`: **İnsan Üretimi** / *Likely Human*
+  - `35–60%`: **Hibrit veya AI Destekli (Belirsiz)** / *Hybrid or AI-Assisted (Uncertain)*
+  - `60–100%`: **Yüksek AI Olasılığı** / *Likely AI-Generated*
+
+---
+
+## 🚀 Kurulum ve Çalıştırma / Setup & Running
+
+### 1) Backend (FastAPI — `http://127.0.0.1:8000`)
+
+```powershell
+cd backend
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe download_models.py   # optional pre-cache
+.\.venv\Scripts\python.exe main.py
+```
+*(Windows: `backend\start_backend.bat` dosyasına çift tıklayarak da başlatabilirsiniz.)*
+
+### 2) Chrome Eklentisi / Chrome Extension (`extension/`)
+
+1. Chrome'da `chrome://extensions` sayfasını açın ve sağ üstten **Geliştirici modu / Developer mode** anahtarını etkinleştirin.
+2. **Paketlenmemiş öğe yükle / Load unpacked** butonuna tıklayıp `extension/` klasörünü seçin.
+3. Eklentiyi sabitleyin (📌) ve simgesine tıklayarak sağda **Yan Panel / Side Panel**i açın (`🟢 Backend bağlı`).
+
+---
+
+## ⚠️ Disclaimer / Yasal ve Etik Uyarı
+
+Statistical and neural AI detection signals represent probabilistic forensic estimates rather than infallible cryptographic proof. Results may vary on heavily edited hybrid drafts, short excerpts, or domain-specific technical jargon, and should always be interpreted alongside human domain judgment rather than used as sole evidence for punitive academic or legal decisions.
+
+İstatistiksel ve nöral yapay zekâ tespit sinyalleri kesin kanıt değil, olasılıksal adli tahminlerdir. Sonuçlar yoğun biçimde düzenlenmiş hibrit metinlerde veya kısa kesitlerde değişkenlik gösterebilir; akademik veya hukuki kararlarda tek başına kesin delil olarak kullanılmamalı, uzman değerlendirmesiyle birlikte yorumlanmalıdır.

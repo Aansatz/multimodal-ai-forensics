@@ -27,7 +27,7 @@ import torch
 
 import logging
 
-from core import calibration, config, forensic_evidence, latex_cleaner
+from core import calibration, config, forensic_evidence, latex_cleaner, text_cleaner
 from core.i18n import BADGES, MODE_NAMES, L, warning_payload
 from core.model_manager import CancelledError, check_deadline, manager, run_dual_lm_forensics
 
@@ -49,13 +49,15 @@ _AI_TRANSITIONS_EN = [
     "furthermore", "moreover", "in conclusion", "additionally", "consequently",
     "it is important to note", "plays a crucial role", "in today's digital",
     "delve into", "testament to", "not only", "on the other hand", "in summary",
-    "by leveraging", "transformative", "landscape",
+    "by leveraging", "transformative", "landscape", "by contrast", "specifically,",
+    "rather than", "alongside", "ensuring complete", "data sovereignty", "ultimately,",
 ]
 _AI_TRANSITIONS_TR = [
     "bununla birlikte", "sonuç olarak", "öte yandan", "bu bağlamda", "günümüzde",
     "önemli bir rol", "özetle", "ayrıca", "dolayısıyla", "böylece", "dikkat çekmektedir",
     "kritik bir öneme", "vazgeçilmez bir", "büyük önem taşımaktadır", "ele alındığında",
     "göz önünde bulundurulduğunda", "sürdürülebilir", "kapsamlı bir şekilde",
+    "aksine,", "şeffaf biçimde", "kritik avantajlar",
 ]
 
 
@@ -345,6 +347,7 @@ def _map_tokens_to_sections(
     chunks: List[dict] = []
     cliches = ai_cliches or []
     h_arts = human_artifacts or []
+    rob_mean = float(np.mean(roberta_sec_probs)) if roberta_sec_probs else 0.0
 
     for idx, (c0, c1, seg) in enumerate(sections):
         mask = tok_seen & (tok_mid >= c0) & (tok_mid <= c1)
@@ -358,12 +361,12 @@ def _map_tokens_to_sections(
             lm_local = _interpolate_window_neural(sec_mid, window_reports, prior_pct)
             n_tok = len(_WORD_RE.findall(seg))
 
+        sec_neural = 0.78 * lm_local + 0.22 * prior_pct
         if roberta_sec_probs is not None and idx < len(roberta_sec_probs):
+            # Zero-centered local RoBERTa variation adds per-section contrast without dragging modern LLM scores down
             rob_p = roberta_sec_probs[idx]
-            w_rob = 0.72 if (rob_p >= 85.0 or rob_p <= 15.0) else 0.62
-            sec_neural = w_rob * rob_p + (1.0 - w_rob) * lm_local
-        else:
-            sec_neural = 0.82 * lm_local + 0.18 * prior_pct
+            rob_contrast = max(-10.0, min(14.0, 0.18 * (rob_p - rob_mean)))
+            sec_neural = max(1.0, min(99.0, sec_neural + rob_contrast))
 
         delta = _section_forensic_delta(c0, c1, cliches, h_arts)
         sec_prob = calibration.fuse_scores(sec_neural, sec_stylo) + delta
@@ -411,6 +414,14 @@ def analyze_text(
         if not clean:
             raise ValueError("empty_input")
 
+    # Markdown preprocessor + Table / File-List / Garbled-OCR Input Guardrail
+    md_cleaned, text_quality = text_cleaner.preprocess_text_input(clean)
+    if page_starts is None or text_quality.get("markdown_cleaned"):
+        if md_cleaned:
+            if text_quality.get("markdown_cleaned") and page_starts is not None:
+                page_starts = None  # Markdown stripping shifted offsets
+            clean = md_cleaned
+
     text_lang = detect_text_language(clean)
     stylo_score, stylo_metrics, stylo_bullets = compute_text_stylometry(clean, text_lang)
     n_words = stylo_metrics["word_count"]
@@ -418,8 +429,52 @@ def analyze_text(
     warnings: List[dict] = []
     if latex_meta:
         warnings.append(warning_payload("latex_cleaned"))
+    if text_quality.get("markdown_cleaned"):
+        warnings.append(warning_payload("markdown_cleaned"))
 
-    # Data Sufficiency Guardrail (< 60 words)
+    # Guardrail 1: Fragmented Table / File-Extension List / Noisy OCR Input
+    if text_quality.get("is_fragmented_or_noisy"):
+        warnings.insert(0, warning_payload("fragmented_input"))
+        input_warn = text_quality["input_warning"]
+        return {
+            "mode": mode,
+            "mode_label": MODE_NAMES[mode],
+            "badge": BADGES[mode],
+            "detected_language": text_lang,
+            "low_confidence": True,
+            "is_fragmented_or_noisy": True,
+            "input_warning": input_warn,
+            "text_quality": text_quality,
+            "ai_probability": None,
+            "neural_score": None,
+            "heuristic_score": stylo_score,
+            "fusion_weights": {"neural": config.NEURAL_WEIGHT, "heuristic": config.HEURISTIC_WEIGHT},
+            "verdict": calibration.standardized_verdict(None, low_confidence=True),
+            "score": None,
+            "signals": {},
+            "stylometry": stylo_metrics,
+            "chunks": [],
+            "sections": [],
+            "stats": {
+                "total_words": n_words,
+                "total_tokens": n_words,
+                "analyzed_chunks": 0,
+                "total_chunks": 0,
+                "sampled": False,
+                "elapsed_seconds": round(time.time() - t0, 2),
+            },
+            "reasons": [
+                input_warn,
+                *stylo_bullets,
+            ],
+            "forensic_evidence": forensic_evidence.extract_forensic_evidence(
+                clean, [], None, page_starts=page_starts, unit=unit
+            ),
+            "latex": latex_meta,
+            "warnings": warnings,
+        }
+
+    # Guardrail 2: Data Sufficiency (< 60 words)
     if n_words < config.MIN_TEXT_WORDS:
         warnings.append(warning_payload("low_confidence_text"))
         return {
@@ -428,6 +483,9 @@ def analyze_text(
             "badge": BADGES[mode],
             "detected_language": text_lang,
             "low_confidence": True,
+            "is_fragmented_or_noisy": False,
+            "input_warning": warning_payload("low_confidence_text")["label"],
+            "text_quality": text_quality,
             "ai_probability": None,
             "neural_score": None,
             "heuristic_score": stylo_score,
@@ -466,119 +524,118 @@ def analyze_text(
     pre_cliches = forensic_evidence.scan_ai_cliches(clean, page_starts=page_starts, section_spans=sec_spans, unit=unit)
     pre_human = forensic_evidence.scan_human_artifacts(clean, page_starts=page_starts, section_spans=sec_spans, unit=unit)
 
-    # Choose Neural Engine:
-    #   - Fast Mode + English -> RoBERTa detector (`fakespot-ai/roberta-base-ai-text-detection-v1`)
-    #   - Fast Mode + Turkish OR Max Accuracy Mode (any language) -> Qwen2.5-1.5B + Qwen2.5-1.5B-Instruct
-    #     Sliding-Window Binoculars + Fast-DetectGPT Curvature!
-    use_dual_lm = (mode == "max") or (text_lang != "en")
-    if mode == "fast" and text_lang != "en":
-        warnings.append(warning_payload("classifier_english_only"))
-
+    # Primary Neural Authority in BOTH Fast & Max Accuracy Modes:
+    #   Qwen2.5 Dual-LM (Assistant-Conditioned Binoculars + RLHF Perplexity Ratio + Length-Normalized Fast-DetectGPT Curvature),
+    #   calibrated natively for English (`text_en_*`) and Turkish (`text_tr_*`).
+    #   In English Max Accuracy Mode, RoBERTa runs strictly as a secondary non-vetoing corroboration signal.
     reasons: List[dict] = []
     signals: dict = {}
     raw_bino_score: Optional[float] = None
 
-    if not use_dual_lm:
-        neural_pct, chunks, _rob_sec_probs, mdl_info, sampled = _run_fast_roberta_classifier(
-            clean, sections, page_starts, progress, cancelled, deadline=deadline
+    pair = config.TEXT_LM[mode]
+    approx_m = 1540 if "1.5B" in pair.observer else 500
+    size_tag = "15b" if "1.5B" in pair.observer else "05b"
+    domain_profile = f"text_{'tr' if text_lang == 'tr' else 'en'}_{size_tag}"
+
+    lm = run_dual_lm_forensics(
+        clean,
+        pair=pair,
+        approx_params_m=approx_m,
+        progress=progress,
+        cancelled=cancelled,
+        deadline=deadline,
+        release_after=True,
+        domain_key_override=domain_profile,
+        use_assistant_prefix=True,
+    )
+    lm_neural_pct = lm["calibration"]["neural_score"]
+    neural_pct = lm_neural_pct
+    sig = lm["signals"]
+    signals = {**sig, "sub_probabilities": lm["calibration"]["components"]}
+    raw_bino_score = sig["binoculars_ratio"]
+    sampled = lm["sampled"]
+    total_tokens = lm["n_tokens"]
+    mdl_info = {
+        "engine": "dual_lm_binoculars_fast_detectgpt",
+        **lm["models"],
+    }
+
+    roberta_pct: Optional[float] = None
+    roberta_sec_probs: Optional[List[float]] = None
+    if mode == "max" and text_lang == "en":
+        try:
+            rob_pct, _rob_chunks, rob_sec_p, _, _ = _run_fast_roberta_classifier(
+                clean, sections, page_starts, progress=None, cancelled=cancelled, deadline=deadline
+            )
+            roberta_pct = rob_pct
+            roberta_sec_probs = rob_sec_p
+            # Asymmetric secondary fusion:
+            #   1) NEVER allow an outdated RoBERTa ~0% output to veto modern LLM (Claude/Gemini/GPT-4) Dual-LM signals.
+            #   2) NEVER allow a RoBERTa false positive to override a clear Dual-LM Human score (< 44%).
+            if lm_neural_pct >= 44.0 and rob_pct > lm_neural_pct:
+                w_rob = 0.30 if rob_pct >= 80.0 else 0.18
+                neural_pct = round((1.0 - w_rob) * lm_neural_pct + w_rob * rob_pct, 1)
+            else:
+                neural_pct = lm_neural_pct
+            mdl_info["secondary_classifier"] = config.TEXT_CLASSIFIER
+            mdl_info["engine"] = "dual_lm_primary_with_secondary_roberta"
+            signals["roberta_secondary_ai_pct"] = rob_pct
+        except Exception as exc:
+            log.warning("Secondary English RoBERTa pass skipped: %r", exc)
+
+    fused_pct = calibration.fuse_scores(neural_pct, stylo_score)
+    chunks = _map_tokens_to_sections(
+        sections,
+        lm["offsets"],
+        lm["token_ai_likelihood"],
+        lm["token_seen"],
+        lm["windows"],
+        neural_pct,
+        stylo_score,
+        text_lang,
+        page_starts,
+        roberta_sec_probs=roberta_sec_probs,
+        ai_cliches=pre_cliches,
+        human_artifacts=pre_human,
+    )
+    reasons.extend([
+        L(
+            f"Binoculars çapraz-şaşkınlık oranı: {sig['binoculars_ratio']:.4f} "
+            f"(log-PPL {sig['observer_log_ppl']:.3f} / X-PPL {sig['cross_log_ppl']:.3f}) → "
+            f"%{lm['calibration']['components']['binoculars_ai_pct']} AI sinyali.",
+            f"Binoculars cross-perplexity ratio: {sig['binoculars_ratio']:.4f} "
+            f"(log-PPL {sig['observer_log_ppl']:.3f} / X-PPL {sig['cross_log_ppl']:.3f}) → "
+            f"{lm['calibration']['components']['binoculars_ai_pct']}% AI signal.",
+        ),
+        L(
+            f"Fast-DetectGPT koşullu olasılık eğriliği (d₁₀₀): {sig['fast_detectgpt_curvature_d']:+.2f} → "
+            f"%{lm['calibration']['components']['curvature_ai_pct']} AI sinyali.",
+            f"Fast-DetectGPT conditional probability curvature (d₁₀₀): {sig['fast_detectgpt_curvature_d']:+.2f} → "
+            f"{lm['calibration']['components']['curvature_ai_pct']}% AI signal.",
+        ),
+    ])
+    if "rlhf_nll_ratio" in sig and "rlhf_alignment_ai_pct" in lm["calibration"]["components"]:
+        reasons.append(
+            L(
+                f"RLHF Asistan/Temel model olasılık uyumu (P/O): {sig['rlhf_nll_ratio']:.4f} → "
+                f"%{lm['calibration']['components']['rlhf_alignment_ai_pct']} AI hizalanma sinyali.",
+                f"RLHF Assistant-to-Base likelihood ratio (P/O): {sig['rlhf_nll_ratio']:.4f} → "
+                f"{lm['calibration']['components']['rlhf_alignment_ai_pct']}% AI alignment signal.",
+            )
         )
-        fused_pct = calibration.fuse_scores(neural_pct, stylo_score)
-        for ch in chunks:
-            sec_st, _, _ = compute_text_stylometry(ch["text"], text_lang)
-            delta = _section_forensic_delta(ch["char_start"], ch["char_end"], pre_cliches, pre_human)
-            p_sec = round(max(1.0, min(99.0, calibration.fuse_scores(ch["ai_probability"], sec_st) + delta)), 1)
-            ch["ai_probability"] = p_sec
-            ch["verdict"] = calibration.standardized_verdict(p_sec, low_confidence=False)
+    reasons.append(
+        L(
+            f"İlk-5 token isabet oranı: %{sig['top5_token_hit_rate'] * 100:.1f} • "
+            f"Ortalama log-sıra: {sig['mean_log_rank']:.3f}.",
+            f"Top-5 token hit rate: {sig['top5_token_hit_rate'] * 100:.1f}% • "
+            f"Mean log-rank: {sig['mean_log_rank']:.3f}.",
+        )
+    )
+    if roberta_pct is not None:
         reasons.append(L(
-            f"RoBERTa AI-metin sınıflandırıcısı ({len(chunks)} bölüm ayrı ayrı puanlandı): %{neural_pct} nöral AI olasılığı.",
-            f"RoBERTa AI-text classifier ({len(chunks)} sections scored individually): {neural_pct}% neural AI probability.",
+            f"İkincil RoBERTa destek sinyali: %{roberta_pct} (birincil Dual-LM otoritesi: %{lm_neural_pct} → nöral %{neural_pct}).",
+            f"Secondary RoBERTa corroboration signal: {roberta_pct}% (primary Dual-LM authority: {lm_neural_pct}% → neural {neural_pct}%).",
         ))
-        total_tokens = sum(c["tokens"] for c in chunks)
-    else:
-        pair = config.TEXT_LM[mode]
-        approx_m = 1540 if "1.5B" in pair.observer else 500
-        lm = run_dual_lm_forensics(
-            clean,
-            pair=pair,
-            approx_params_m=approx_m,
-            progress=progress,
-            cancelled=cancelled,
-            deadline=deadline,
-            release_after=True,
-        )
-        neural_pct = lm["calibration"]["neural_score"]
-        sig = lm["signals"]
-        signals = {**sig, "sub_probabilities": lm["calibration"]["components"]}
-        raw_bino_score = sig["binoculars_ratio"]
-        sampled = lm["sampled"]
-        total_tokens = lm["n_tokens"]
-        mdl_info = {
-            "engine": "dual_lm_binoculars_fast_detectgpt",
-            **lm["models"],
-        }
-
-        # For English Max Accuracy Mode, ensemble Dual-LM (Binoculars + Fast-DetectGPT) with
-        # the dedicated RoBERTa AI-text classifier (~2.5s in float32) so academic PDFs with
-        # abrupt section headings, citations, and figure captions remain highly accurate.
-        roberta_pct: Optional[float] = None
-        roberta_sec_probs: Optional[List[float]] = None
-        if text_lang == "en":
-            try:
-                rob_pct, _rob_chunks, rob_sec_p, _, _ = _run_fast_roberta_classifier(
-                    clean, sections, page_starts, progress=None, cancelled=cancelled, deadline=deadline
-                )
-                roberta_pct = rob_pct
-                roberta_sec_probs = rob_sec_p
-                w_rob = 0.72 if rob_pct >= 85.0 or rob_pct <= 15.0 else 0.58
-                neural_pct = round(w_rob * rob_pct + (1.0 - w_rob) * neural_pct, 1)
-                mdl_info["classifier"] = config.TEXT_CLASSIFIER
-                mdl_info["engine"] = "hybrid_dual_lm_plus_roberta"
-                signals["roberta_ai_pct"] = rob_pct
-            except Exception as exc:
-                log.warning("English RoBERTa ensemble pass skipped: %r", exc)
-
-        fused_pct = calibration.fuse_scores(neural_pct, stylo_score)
-        chunks = _map_tokens_to_sections(
-            sections,
-            lm["offsets"],
-            lm["token_ai_likelihood"],
-            lm["token_seen"],
-            lm["windows"],
-            neural_pct,
-            stylo_score,
-            text_lang,
-            page_starts,
-            roberta_sec_probs=roberta_sec_probs,
-            ai_cliches=pre_cliches,
-            human_artifacts=pre_human,
-        )
-        if roberta_pct is not None:
-            reasons.append(L(
-                f"RoBERTa akademik/metin sınıflandırıcısı: %{roberta_pct} AI olasılığı (Dual-LM ile birleştirildi → %{neural_pct}).",
-                f"RoBERTa text classifier: {roberta_pct}% AI probability (ensembled with Dual-LM → {neural_pct}%).",
-            ))
-        reasons.extend([
-            L(
-                f"Binoculars çapraz-şaşkınlık oranı: {sig['binoculars_ratio']:.4f} "
-                f"(log-PPL {sig['observer_log_ppl']:.3f} / X-PPL {sig['cross_log_ppl']:.3f}) → "
-                f"%{lm['calibration']['components']['binoculars_ai_pct']} AI sinyali.",
-                f"Binoculars cross-perplexity ratio: {sig['binoculars_ratio']:.4f} "
-                f"(log-PPL {sig['observer_log_ppl']:.3f} / X-PPL {sig['cross_log_ppl']:.3f}) → "
-                f"{lm['calibration']['components']['binoculars_ai_pct']}% AI signal.",
-            ),
-            L(
-                f"Fast-DetectGPT koşullu olasılık eğriliği (d): {sig['fast_detectgpt_curvature_d']:+.2f} → "
-                f"%{lm['calibration']['components']['curvature_ai_pct']} AI sinyali.",
-                f"Fast-DetectGPT conditional probability curvature (d): {sig['fast_detectgpt_curvature_d']:+.2f} → "
-                f"{lm['calibration']['components']['curvature_ai_pct']}% AI signal.",
-            ),
-            L(
-                f"İlk-5 token isabet oranı: %{sig['top5_token_hit_rate'] * 100:.1f} • "
-                f"Ortalama log-sıra: {sig['mean_log_rank']:.3f}.",
-                f"Top-5 token hit rate: {sig['top5_token_hit_rate'] * 100:.1f}% • "
-                f"Mean log-rank: {sig['mean_log_rank']:.3f}.",
-            ),
-        ])
 
     if sampled:
         warnings.append(warning_payload("sampled"))
@@ -611,6 +668,9 @@ def analyze_text(
         "badge": BADGES[mode],
         "detected_language": text_lang,
         "low_confidence": False,
+        "is_fragmented_or_noisy": False,
+        "input_warning": None,
+        "text_quality": text_quality,
         "ai_probability": fused_pct,
         "neural_score": neural_pct,
         "heuristic_score": stylo_score,

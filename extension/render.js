@@ -21,7 +21,22 @@ function chunkColor(p) {
   return `hsl(${Math.round(125 - 1.25 * clamped)}, 72%, 44%)`;
 }
 function verdictClass(key) {
-  return { likely_ai: "ai", likely_human: "human", hybrid: "unsure", insufficient: "unsure" }[key] || "unsure";
+  return {
+    likely_ai: "ai",
+    likely_human: "human",
+    hybrid: "unsure",
+    insufficient: "unsure",
+    ui_screenshot: "unsure",
+  }[key] || "unsure";
+}
+
+function guardBannerHtml(kind, titleKey, bodyLabel) {
+  const msg = pick(bodyLabel);
+  if (!msg) return "";
+  return `<div class="guard-banner ${esc(kind)}" role="status">
+    <div class="guard-banner-title">${esc(t(titleKey))}</div>
+    <div class="guard-banner-body">${esc(msg)}</div>
+  </div>`;
 }
 
 function warningsHtml(list) {
@@ -195,9 +210,12 @@ function renderTextResult(r) {
       t("latexBadge", { math: ltx.stripped_math_segments || 0, comments: ltx.stripped_comments || 0 })
     )}</span></div>`;
   }
+  if (r.text_quality && r.text_quality.markdown_cleaned) {
+    docBanner += `<div><span class="latex-pill">${esc(t("mdCleanedBadge"))}</span></div>`;
+  }
   if (r.document) {
     const unitWord = r.document.unit === "slide" ? t("slide").toLowerCase() : t("page").toLowerCase();
-    docBanner = `<div class="muted small" style="margin-bottom:6px">${esc(
+    docBanner += `<div class="muted small" style="margin-bottom:6px">${esc(
       t("docInfo", {
         name: r.document.filename || "",
         fmt: (r.document.format || "").toUpperCase(),
@@ -212,6 +230,15 @@ function renderTextResult(r) {
         .join("")}</div>`;
     }
   }
+
+  const topGuardBanner =
+    r.input_warning || r.low_confidence
+      ? guardBannerHtml(
+          "warn",
+          "inputGuardTitle",
+          r.input_warning || (r.warnings && r.warnings[0] && r.warnings[0].label)
+        )
+      : "";
 
   const unitLabel = r.document && r.document.unit === "slide" ? t("slide") : t("page");
   const chunkMap = chunks
@@ -234,9 +261,11 @@ function renderTextResult(r) {
     .join("");
 
   const mdlText = r.models
-    ? r.models.classifier
-      ? r.models.classifier.split("/").pop()
-      : `${(r.models.observer || "").split("/").pop()} + ${(r.models.performer || "").split("/").pop()}`
+    ? r.models.observer && r.models.performer
+      ? `${r.models.observer.split("/").pop()} + ${r.models.performer.split("/").pop()}`
+      : r.models.classifier
+        ? r.models.classifier.split("/").pop()
+        : "—"
     : "—";
 
   const reasonsHtml =
@@ -254,6 +283,7 @@ function renderTextResult(r) {
 
   return `<div class="res-card">
     <span class="badge ${badgeCls}">${badgeIco}${esc(pick(r.badge))}</span>
+    ${topGuardBanner}
     ${docBanner}
     <div class="score-row">
       ${gaugeHtml(r.ai_probability, t("aiProbability"), r.low_confidence)}
@@ -278,8 +308,19 @@ function renderTextResult(r) {
 function renderImageResult(r, originalUrl) {
   const badgeCls = r.mode === "fast" ? "fast" : "max";
   const badgeIco = r.mode === "fast" ? "⚡ " : "🎯 ";
-  const vcls = verdictClass(r.verdict?.key);
-  const p = r.ai_probability ?? r.ai_signal_score;
+  const isUi = Boolean(r.is_screenshot_or_ui);
+  const vcls = isUi ? "unsure" : verdictClass(r.verdict?.key);
+  const p = isUi ? null : (r.ai_probability ?? r.ai_signal_score);
+  const uiBanner =
+    isUi || r.screenshot_warning
+      ? guardBannerHtml(
+          "ui",
+          "uiGuardTitle",
+          r.screenshot_warning || (r.warnings && r.warnings[0] && r.warnings[0].label)
+        )
+      : r.low_confidence && r.warnings && r.warnings.length
+        ? guardBannerHtml("warn", "inputGuardTitle", r.warnings[0].label)
+        : "";
 
   const sigs =
     r.metadata && r.metadata.ai_signatures && r.metadata.ai_signatures.length
@@ -301,8 +342,9 @@ function renderImageResult(r, originalUrl) {
   return `<div class="res-card">
     <span class="badge ${badgeCls}">${badgeIco}${esc(pick(r.badge || { tr: "Görsel Analizi", en: "Image Analysis" }))}</span>
     <p class="res-title">🖼️ ${esc(t("imageForensics"))}</p>
+    ${uiBanner}
     <div class="score-row">
-      ${gaugeHtml(p, t("aiProbability"), r.low_confidence)}
+      ${gaugeHtml(p, t("aiProbability"), r.low_confidence || isUi)}
       <div>
         <div class="verdict ${vcls}">${esc(pick(r.verdict?.label))}</div>
         <div class="muted small">${r.image.width}×${r.image.height} • ${esc(r.image.format || "?")} • ${(r.image.size_bytes / 1024).toFixed(0)} KB</div>

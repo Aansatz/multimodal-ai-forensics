@@ -188,6 +188,7 @@ class ImagePane {
       paneProgress: q(".pane-progress"),
       error: q(".error-box"),
       ocrCard: q(".ocr-card"),
+      ocrWarn: q(".ocr-warning"),
       ocrText: q(".ocr-text"),
       ocrMeta: q(".ocr-meta"),
       btnConfirm: q(".btn-confirm"),
@@ -245,6 +246,10 @@ class ImagePane {
     bindError(this.el.textError, null);
     bindHtml(this.el.textResult, null);
     bindHtml(this.el.imageResult, null);
+    if (this.el.ocrWarn) {
+      bindHtml(this.el.ocrWarn, null);
+      this.el.ocrWarn.hidden = true;
+    }
     this.el.ocrCard.hidden = true;
   }
 
@@ -334,6 +339,15 @@ class ImagePane {
     try {
       const res = await postFile("/ocr", this.blob, this.name);
       this.el.ocrCard.hidden = false;
+      if (this.el.ocrWarn) {
+        if (res.ocr_quality_warning) {
+          this.el.ocrWarn.hidden = false;
+          bindHtml(this.el.ocrWarn, () => guardBannerHtml("warn", "ocrGuardTitle", res.ocr_quality_warning));
+        } else {
+          bindHtml(this.el.ocrWarn, null);
+          this.el.ocrWarn.hidden = true;
+        }
+      }
       this.el.ocrText.value = res.text || "";
       bindText(this.el.ocrMeta, () =>
         res.text

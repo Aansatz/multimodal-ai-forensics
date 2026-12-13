@@ -19,6 +19,7 @@ import logging
 import re
 from typing import Callable, Dict, List, Optional, Tuple
 
+import cv2
 import numpy as np
 import torch
 from PIL import ExifTags, Image, ImageOps
@@ -55,6 +56,135 @@ _LUT_STOPS = np.array([
     [0.86, 249, 140, 10],
     [1.00, 252, 255, 164],
 ], dtype=np.float64)
+
+
+SCREENSHOT_UI_WARNING = L(
+    "Dijital Ekran Görüntüsü / Arayüz (UI) Tespit Edildi — Görsel AI dedektörü fotoğraflar ve illüstrasyonlar için eğitilmiştir; uygulama/web ekran görüntülerinde yanlış pozitif verebilir. Ekrandaki metni analiz etmek için 'Görseldeki Metni Oku (OCR)' butonunu kullanın.",
+    "Digital Screenshot / UI Detected — The image AI detector is trained for photos and illustrations and may trigger false positives on software/web screenshots. Use 'Extract Text (OCR)' to analyze text on screen.",
+)
+
+SCREENSHOT_UI_VERDICT = {
+    "key": "ui_screenshot",
+    "label": L(
+        "Dijital Ekran Görüntüsü / Arayüz (Belirsiz)",
+        "Digital Screenshot / UI (Uncertain)",
+    ),
+}
+
+
+def detect_screenshot_or_ui(
+    rgb_img: Image.Image,
+    img_format: Optional[str],
+    meta: dict,
+    signatures: List[dict],
+) -> Tuple[bool, dict]:
+    """Pure OpenCV/NumPy detector for flat digital UI / web / table / IDE screenshots."""
+    if meta.get("camera_detected") or signatures:
+        return False, {
+            "is_screenshot_or_ui": False,
+            "flat_pixel_ratio": 0.0,
+            "top8_palette_share": 0.0,
+            "axis_aligned_edge_ratio": 0.0,
+            "sharp_edge_ratio": 0.0,
+            "grid_line_count": 0,
+        }
+
+    arr = np.asarray(rgb_img, dtype=np.uint8)
+    h, w = arr.shape[:2]
+    max_side = max(h, w)
+    if max_side > 720:
+        scale = 720.0 / float(max_side)
+        arr = cv2.resize(
+            arr,
+            (max(32, int(round(w * scale))), max(32, int(round(h * scale)))),
+            interpolation=cv2.INTER_NEAREST,
+        )
+    sh, sw = arr.shape[:2]
+    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+
+    # 1) Flat / solid-color pixel ratio (3x3 morphological range <= 2 intensity levels)
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    local_range = cv2.dilate(gray, kernel) - cv2.erode(gray, kernel)
+    flat_mask = local_range <= 2
+    flat_ratio = float(flat_mask.mean())
+
+    # 2) Quantized 32x32x32 RGB color palette concentration (UI themes use a handful of solid colors)
+    q = (arr[:, :, 0].astype(np.int32) >> 3) * 1024 + (arr[:, :, 1].astype(np.int32) >> 3) * 32 + (arr[:, :, 2].astype(np.int32) >> 3)
+    counts = np.bincount(q.ravel(), minlength=32768)
+    top8_share = float(np.sort(counts)[-8:].sum()) / float(max(1, sh * sw))
+
+    # 3) Sobel axis-aligned sharp line & text-edge density
+    gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+    gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+    mag = np.hypot(gx, gy)
+    strong_edges = mag > 40.0
+    sharp_edge_ratio = float(strong_edges.mean())
+    if int(strong_edges.sum()) >= 40:
+        axis_edges = strong_edges & ((gx >= 2.8 * gy) | (gy >= 2.8 * gx))
+        axis_ratio = float(axis_edges.sum()) / float(strong_edges.sum())
+    else:
+        axis_ratio = 0.0
+
+    # 4) Sustained horizontal / vertical UI dividers, table borders, and window chrome
+    h_line_rows = int(((gy > 24.0) & (gx < 8.0)).mean(axis=1).__ge__(0.24).sum())
+    v_line_cols = int(((gx > 24.0) & (gy < 8.0)).mean(axis=0).__ge__(0.24).sum())
+    grid_lines = h_line_rows + v_line_cols
+
+    # 5) Crisp glyph/UI contrast transitions next to flat background pixels
+    dilated_flat = cv2.dilate(flat_mask.astype(np.uint8), kernel) > 0
+    crisp_ui_edges = float((strong_edges & dilated_flat).mean())
+
+    fmt_upper = (img_format or "").upper()
+    aspect = float(w) / float(max(1, h))
+    screen_like_meta = (not meta.get("camera_detected")) and (
+        fmt_upper in ("PNG", "WEBP", "BMP") or (0.42 <= aspect <= 2.65 and not meta.get("has_exif"))
+    )
+
+    ui_points = 0
+    if flat_ratio >= 0.56:
+        ui_points += 2
+    elif flat_ratio >= 0.44:
+        ui_points += 1
+
+    if top8_share >= 0.70:
+        ui_points += 2
+    elif top8_share >= 0.56:
+        ui_points += 1
+
+    if axis_ratio >= 0.54 and sharp_edge_ratio >= 0.010:
+        ui_points += 2
+    elif axis_ratio >= 0.45 and sharp_edge_ratio >= 0.008:
+        ui_points += 1
+
+    if grid_lines >= 3:
+        ui_points += 2
+    elif grid_lines >= 1:
+        ui_points += 1
+
+    if crisp_ui_edges >= 0.012:
+        ui_points += 1
+    if screen_like_meta:
+        ui_points += 1
+
+    # Require BOTH substantial flat UI surface AND crisp digital edges/lines so blank canvases or smooth gradients don't trigger
+    is_ui = bool(
+        flat_ratio >= 0.44
+        and top8_share >= 0.56
+        and sharp_edge_ratio >= 0.008
+        and crisp_ui_edges >= 0.006
+        and ui_points >= 6
+    )
+
+    return is_ui, {
+        "is_screenshot_or_ui": is_ui,
+        "ui_score_points": ui_points,
+        "flat_pixel_ratio": round(flat_ratio, 4),
+        "top8_palette_share": round(top8_share, 4),
+        "axis_aligned_edge_ratio": round(axis_ratio, 4),
+        "sharp_edge_ratio": round(sharp_edge_ratio, 4),
+        "crisp_ui_edge_ratio": round(crisp_ui_edges, 4),
+        "grid_line_count": grid_lines,
+    }
 
 
 def _to_text(v) -> str:
@@ -300,6 +430,7 @@ def analyze_image(
 
     meta, texts = _collect_metadata(img, data)
     signatures = _find_signatures(texts)
+    is_ui_screenshot, ui_metrics = detect_screenshot_or_ui(rgb, img.format, meta, signatures)
     fft, spectrum_b64 = _fft_analysis(img)
 
     # Supporting forensic score (15% weight)
@@ -330,6 +461,14 @@ def analyze_image(
             f"Kamera EXIF verisi mevcut ({cam}); gerçek fotoğraf lehine destekleyici sinyal.",
             f"Camera EXIF metadata present ({cam}); supporting signal for a real photograph.",
         ))
+    elif is_ui_screenshot:
+        forensic_score = 32.0
+        reasons.append(L(
+            f"Düz renkli dijital arayüz/tablo dokusu algılandı (düz piksel oranı %{ui_metrics['flat_pixel_ratio'] * 100:.1f}, "
+            f"eksen hizalı keskin çizgi oranı %{ui_metrics['axis_aligned_edge_ratio'] * 100:.1f}, {ui_metrics['grid_line_count']} ızgara çizgisi).",
+            f"Flat digital UI/table geometry detected (flat-color ratio {ui_metrics['flat_pixel_ratio'] * 100:.1f}%, "
+            f"axis-aligned sharp edge ratio {ui_metrics['axis_aligned_edge_ratio'] * 100:.1f}%, {ui_metrics['grid_line_count']} grid lines).",
+        ))
     elif not meta["has_exif"] and not signatures:
         reasons.append(L(
             "EXIF metaverisi yok (WhatsApp/sosyal medya sıkıştırması metaveriyi siler; nöral sınıflandırıcı birincil sinyal olarak kullanıldı).",
@@ -338,13 +477,13 @@ def analyze_image(
 
     spikes = fft["spectral_spikes"]
     hf = fft["hf_energy_ratio"]
-    if spikes >= 12:
+    if spikes >= 12 and not is_ui_screenshot:
         forensic_score += 10.0
         reasons.append(L(
             f"2B FFT yüksek frekans bandında {spikes} izole spektral tepe saptandı.",
             f"2D FFT detected {spikes} isolated spectral peaks in the high-frequency band.",
         ))
-    if hf < 0.0005:
+    if hf < 0.0005 and not is_ui_screenshot:
         forensic_score += 6.0
     reasons.append(L(
         f"2B FFT yüksek frekans enerji oranı: %{fft['hf_energy_percent']}.",
@@ -352,44 +491,69 @@ def analyze_image(
     ))
     forensic_score = round(max(0.0, min(100.0, forensic_score)), 1)
 
+    eff_cls_mode = "fast" if is_ui_screenshot else mode
     neural_pct, model_details = _classify_image_neural(
-        rgb, mode=mode, progress=progress, cancelled=cancelled, release_after=release_after
+        rgb, mode=eff_cls_mode, progress=progress, cancelled=cancelled, release_after=release_after
     )
 
     warnings: List[dict] = []
     if low_conf:
         warnings.append(warning_payload("low_confidence_image"))
 
+    raw_neural_pct = neural_pct
     if neural_pct is not None:
-        fused_pct = calibration.fuse_scores(neural_pct, forensic_score)
+        raw_fused = calibration.fuse_scores(neural_pct, forensic_score)
         if strong:
-            fused_pct = round(max(fused_pct, 90.0), 1)
+            raw_fused = round(max(raw_fused, 90.0), 1)
         mdl_summary = ", ".join(f"{m['model'].split('/')[-1]}: %{m['ai_probability']}" for m in model_details)
-        reasons.insert(
-            0,
-            L(
-                f"Nöral görsel sınıflandırıcı ({mdl_summary}) → %{neural_pct} AI olasılığı "
-                f"(%85 Nöral + %15 Adli = %{fused_pct}).",
-                f"Neural image classifier ({mdl_summary}) → {neural_pct}% AI probability "
-                f"(85% Neural + 15% Forensics = {fused_pct}%).",
-            ),
-        )
+        if is_ui_screenshot:
+            # Dampen/cap software screenshot score to informational/uncertain band (never red High AI!)
+            fused_pct = round(min(42.0, 28.0 + 0.14 * raw_fused), 1)
+            reasons.insert(0, SCREENSHOT_UI_WARNING)
+            reasons.insert(
+                1,
+                L(
+                    f"Ham fotoğraf sınıflandırıcı çıktısı (%{raw_neural_pct}) dijital arayüz/ızgara kenarları nedeniyle yanlış pozitif eğilimlidir ve belirsiz banda çekilmiştir (%{fused_pct}).",
+                    f"Raw photo-classifier output ({raw_neural_pct}%) is prone to false positives on digital UI/grid edges and was dampened to the uncertain band ({fused_pct}%).",
+                ),
+            )
+        else:
+            fused_pct = raw_fused
+            reasons.insert(
+                0,
+                L(
+                    f"Nöral görsel sınıflandırıcı ({mdl_summary}) → %{neural_pct} AI olasılığı "
+                    f"(%85 Nöral + %15 Adli = %{fused_pct}).",
+                    f"Neural image classifier ({mdl_summary}) → {neural_pct}% AI probability "
+                    f"(85% Neural + 15% Forensics = {fused_pct}%).",
+                ),
+            )
     else:
         warnings.append(warning_payload("classifier_unavailable"))
         fused_pct = forensic_score
 
+    if is_ui_screenshot:
+        low_conf = True
+        warnings.insert(0, {"key": "ui_screenshot", "label": SCREENSHOT_UI_WARNING})
+        verdict = SCREENSHOT_UI_VERDICT
+    else:
+        verdict = calibration.standardized_verdict(fused_pct, low_confidence=low_conf)
+
     warnings.append(warning_payload("heuristic_only"))
-    verdict = calibration.standardized_verdict(fused_pct, low_confidence=low_conf)
 
     return {
         "filename": filename,
         "mode": mode,
         "mode_label": MODE_NAMES[mode],
         "badge": BADGES[mode],
+        "is_screenshot_or_ui": is_ui_screenshot,
+        "screenshot_warning": SCREENSHOT_UI_WARNING if is_ui_screenshot else None,
+        "ui_forensics": ui_metrics,
         "low_confidence": low_conf,
         "ai_probability": None if low_conf else fused_pct,
         "ai_signal_score": fused_pct,
-        "neural_score": neural_pct,
+        "neural_score": fused_pct if is_ui_screenshot else neural_pct,
+        "raw_neural_score": raw_neural_pct,
         "heuristic_score": forensic_score,
         "fusion_weights": {"neural": config.NEURAL_WEIGHT, "heuristic": config.HEURISTIC_WEIGHT},
         "models": model_details,

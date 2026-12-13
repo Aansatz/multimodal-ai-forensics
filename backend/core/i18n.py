@@ -63,6 +63,14 @@ WARNINGS: Dict[str, Label] = {
         "LaTeX / Overleaf kaynağı algılandı: önsöz, matematik blokları ve komutlar temizlenerek düz metin analiz edildi.",
         "LaTeX / Overleaf source detected: preamble, math blocks, and macros were stripped before prose analysis.",
     ),
+    "markdown_cleaned": L(
+        "Markdown biçimlendirme gürültüsü (tablolar, kod blokları, rozetler, başlıklar) temizlenerek düz cümleler analiz edildi.",
+        "Markdown formatting noise (tables, code fences, badges, headings) was stripped before scoring clean prose.",
+    ),
+    "fragmented_input": L(
+        "Tablo, dosya listesi veya bozuk OCR metni tespit edildi. Güvenilir AI tespiti için en az 2–3 cümlelik düz paragraf seçin.",
+        "Table, file list, or noisy OCR text detected. For reliable AI detection, select clean prose paragraphs (at least 2–3 full sentences).",
+    ),
     "video_audio_capped": L(
         "CPU hız sınırı kapsamında videonun ses kanalının ilk 15 saniyesi analiz edildi.",
         "Analyzed the first 15 seconds of the video's audio track for fast CPU execution.",

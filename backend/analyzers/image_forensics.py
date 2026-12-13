@@ -9,7 +9,7 @@ Combines:
   - Supporting forensics (15% weight):
       EXIF / PNG / XMP / C2PA metadata provenance & AI tool signatures +
       2D FFT log-magnitude spectrum visualizer (`spectrum_png_base64`), high-frequency energy ratio,
-      and isolated spectral spike detection.
+      isolated spectral spike detection, JPEG ELA, and manipulation-safe grayscale archival guardrail.
 """
 from __future__ import annotations
 
@@ -17,14 +17,13 @@ import base64
 import io
 import logging
 import re
+import time
 from typing import Callable, Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
 import torch
 from PIL import ExifTags, Image, ImageOps
-
-import time
 
 from core import calibration, config, vlm_analyzer
 from core.i18n import BADGES, MODE_NAMES, L, warning_payload
@@ -63,6 +62,11 @@ SCREENSHOT_UI_WARNING = L(
     "Digital Screenshot / UI Detected — The image AI detector is trained for photos and illustrations and may trigger false positives on software/web screenshots. Use 'Extract Text (OCR)' to analyze text on screen.",
 )
 
+ARCHIVAL_GRAYSCALE_WARNING = L(
+    "Siyah-beyaz / analog arşiv görüntüsü tespit edildi; yerel piksel modeli bu formatta yanılabilir. Olası montaj veya manipülasyon doğrulaması için VLM (Anlamsal Derin Analiz) açılması önerilir.",
+    "Grayscale / archival analog footage detected; local pixel classifiers can misfire on this format. Enable VLM (Semantic Deep Analysis) to verify potential manipulation or compositing.",
+)
+
 SCREENSHOT_UI_VERDICT = {
     "key": "ui_screenshot",
     "label": L(
@@ -87,6 +91,21 @@ def build_low_res_warning(w: int, h: int) -> dict:
     )
 
 
+def _detect_grayscale_archival(rgb_img: Image.Image) -> Tuple[bool, dict]:
+    """Detect grayscale / monochrome / very low-saturation archival, radar, or CRT footage."""
+    arr = np.asarray(rgb_img, dtype=np.uint8)
+    hsv = cv2.cvtColor(arr, cv2.COLOR_RGB2HSV)
+    mean_sat = float(hsv[:, :, 1].mean())
+    spread = np.max(arr, axis=-1).astype(np.int16) - np.min(arr, axis=-1).astype(np.int16)
+    p90_spread = float(np.percentile(spread, 90.0))
+    is_gray = bool(mean_sat <= 22.0 and p90_spread <= 24.0)
+    return is_gray, {
+        "is_grayscale": is_gray,
+        "mean_saturation": round(mean_sat, 2),
+        "p90_channel_spread": round(p90_spread, 2),
+    }
+
+
 def crop_letterbox_bars(rgb_img: Image.Image) -> Tuple[Image.Image, dict]:
     """Detect and auto-crop uniform black/dark letterbox or pillarbox bars (>10% of frame)
     common in mobile/web video-player screenshots, while leaving pure dark-mode UI tables untouched.
@@ -106,13 +125,11 @@ def crop_letterbox_bars(rgb_img: Image.Image) -> Tuple[Image.Image, dict]:
     gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY).astype(np.float32)
 
     def _is_dark_bar_line(vals: np.ndarray) -> bool:
-        # Uniform dark/black border line (allows <=2% tiny status/watermark pixels via p95-p05)
         if float(vals.mean()) > 24.0:
             return False
         p05, p95 = np.percentile(vals, [5.0, 95.0])
         if float(p95 - p05) > 18.0:
             return False
-        # Do not eat rows/cols containing crisp UI text or bright borders
         if float((vals > 95.0).mean()) > 0.015:
             return False
         return True
@@ -148,7 +165,6 @@ def crop_letterbox_bars(rgb_img: Image.Image) -> Tuple[Image.Image, dict]:
     if cw < max(48, int(w * 0.35)) or ch < max(48, int(h * 0.35)):
         return rgb_img, info_none
 
-    # Verify interior is genuinely a distinct brighter/textured scene (not a dark-mode canvas!)
     interior = gray[top:bottom, left:right]
     int_mean = float(interior.mean())
     int_std = float(interior.std())
@@ -175,7 +191,7 @@ def _ela_analysis(rgb_img: Image.Image, quality: int = 90) -> dict:
 
     a = np.asarray(rgb_img, dtype=np.float32)
     b = np.asarray(recomp, dtype=np.float32)
-    diff = np.abs(a - b).mean(axis=-1)  # per-pixel mean RGB residual [0..255]
+    diff = np.abs(a - b).mean(axis=-1)
 
     ela_mean = float(diff.mean())
     ela_p95 = float(np.percentile(diff, 95.0))
@@ -196,7 +212,6 @@ def _ela_analysis(rgb_img: Image.Image, quality: int = 90) -> dict:
         outlier_ratio = 0.0
         p90_blk = ela_mean
 
-    # Pasted/composited meme overlay: localized high-residual blocks against smoother/recompressed background
     splicing_suspect = bool(regional_contrast >= 4.2 and outlier_ratio >= 0.03 and ela_p95 >= 11.0)
     heavy_recompression = bool(ela_mean >= 7.5 or p90_blk >= 12.5)
 
@@ -245,19 +260,15 @@ def detect_screenshot_or_ui(
     sh, sw = arr.shape[:2]
     gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
 
-    # 1) Flat / solid-color pixel ratio (3x3 morphological range <= 2 intensity levels)
     kernel = np.ones((3, 3), dtype=np.uint8)
     local_range = cv2.dilate(gray, kernel) - cv2.erode(gray, kernel)
     flat_mask = local_range <= 2
     flat_ratio = float(flat_mask.mean())
 
-    # Central 65% region check: video-frame / photo screenshots have natural texture & rich color variance
-    # in the center even if player chrome / progress bars / captions appear near the outer edges!
     cy0, cy1 = int(sh * 0.175), max(int(sh * 0.175) + 16, int(sh * 0.825))
     cx0, cx1 = int(sw * 0.175), max(int(sw * 0.175) + 16, int(sw * 0.825))
     center_flat_ratio = float(flat_mask[cy0:cy1, cx0:cx1].mean())
 
-    # 2) Quantized 32x32x32 RGB color palette concentration (global + central 65%)
     q = (arr[:, :, 0].astype(np.int32) >> 3) * 1024 + (arr[:, :, 1].astype(np.int32) >> 3) * 32 + (arr[:, :, 2].astype(np.int32) >> 3)
     counts = np.bincount(q.ravel(), minlength=32768)
     top8_share = float(np.sort(counts)[-8:].sum()) / float(max(1, sh * sw))
@@ -267,7 +278,6 @@ def detect_screenshot_or_ui(
     center_top8_share = float(np.sort(ccounts)[-8:].sum()) / float(max(1, cq.size))
     contains_photo_scene = bool(center_flat_ratio < 0.36 or center_top8_share < 0.50)
 
-    # 3) Sobel axis-aligned sharp line & text-edge density
     gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
     gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
     mag = np.hypot(gx, gy)
@@ -279,12 +289,10 @@ def detect_screenshot_or_ui(
     else:
         axis_ratio = 0.0
 
-    # 4) Sustained horizontal / vertical UI dividers, table borders, and window chrome
     h_line_rows = int(((gy > 24.0) & (gx < 8.0)).mean(axis=1).__ge__(0.24).sum())
     v_line_cols = int(((gx > 24.0) & (gy < 8.0)).mean(axis=0).__ge__(0.24).sum())
     grid_lines = h_line_rows + v_line_cols
 
-    # 5) Crisp glyph/UI contrast transitions next to flat background pixels
     dilated_flat = cv2.dilate(flat_mask.astype(np.uint8), kernel) > 0
     crisp_ui_edges = float((strong_edges & dilated_flat).mean())
 
@@ -320,8 +328,6 @@ def detect_screenshot_or_ui(
     if screen_like_meta:
         ui_points += 1
 
-    # Pure UI screenshot requires flat uniform theme surfaces BOTH globally AND across the central region
-    # (so video-frame or photo screenshots with rich interior scenes are NEVER falsely blocked as pure UI!)
     is_ui = bool(
         (not contains_photo_scene)
         and flat_ratio >= 0.44
@@ -561,11 +567,8 @@ def _classify_image_neural(
         return None, []
     if len(per_model) == 1:
         return per_model[0]["ai_probability"], per_model
-    # Weighted ensemble: Organika/sdxl-detector handles modern diffusion/SDXL/Flux strongly,
-    # umm-maybe/AI-image-detector complements with Midjourney/GAN/classic diffusion coverage.
     probs = [m["ai_probability"] for m in per_model]
     ensemble = 0.60 * probs[0] + 0.40 * probs[1]
-    # If either specialized detector fires with very high confidence (>88%), prevent dilution
     if max(probs) >= 88.0:
         ensemble = max(ensemble, 0.75 * max(probs) + 0.25 * min(probs))
     return round(ensemble, 1), per_model
@@ -600,13 +603,13 @@ def analyze_image(
     low_res = min(cw, ch) < config.LOW_RES_IMAGE_SIDE
     low_conf = tiny_image
 
-    # 2) Pure-UI vs. Photographic/Video-Frame Screenshot Check + 2D FFT + ELA
+    # 2) Pure-UI vs. Photographic/Video-Frame Screenshot Check + Grayscale Check + 2D FFT + ELA
     local_is_ui, ui_metrics = detect_screenshot_or_ui(work_rgb, img.format, meta, signatures)
+    is_grayscale_archival, grayscale_info = _detect_grayscale_archival(work_rgb)
     is_ui_screenshot = local_is_ui
     fft, spectrum_b64 = _fft_analysis(work_rgb)
     ela = _ela_analysis(work_rgb)
 
-    # Supporting forensic score (15% weight)
     forensic_score = 45.0
     reasons: List[dict] = []
     warnings: List[dict] = []
@@ -656,7 +659,6 @@ def analyze_image(
             "No EXIF metadata (WhatsApp/social media or video-frame capture lacks camera EXIF; visual classifier used).",
         ))
 
-    # ELA (Error Level Analysis) splicing / compression signals
     if ela["splicing_suspect"] and not local_is_ui:
         forensic_score += 14.0
         reasons.append(L(
@@ -712,6 +714,7 @@ def analyze_image(
     # 3) Optional Hybrid VLM Semantic Deep Analysis Layer
     vlm_report: Optional[dict] = None
     vlm_overrode_guardrail = False
+    archival_guardrail_active = False
     if enable_vlm:
         if progress:
             progress(1, 2, "vlm_semantic")
@@ -746,8 +749,6 @@ def analyze_image(
             low_conf = True
             verdict = SCREENSHOT_UI_VERDICT
         else:
-            # CRITICAL RULE: When VLM succeeds (especially on <300px images or AI/video/meme scenes),
-            # NEVER let low_resolution or local UI heuristics downgrade the verdict to Uncertain!
             if is_ui_screenshot or low_res or override_block:
                 vlm_overrode_guardrail = bool(is_ui_screenshot or low_res)
             is_ui_screenshot = False
@@ -789,13 +790,36 @@ def analyze_image(
                     ),
                 )
         elif low_res and not strong:
-            # Low-Resolution Guardrail (<300px without VLM): NEVER output a green "Likely Human" verdict!
             fused_pct = round(min(54.0, max(38.0, 38.0 + 0.16 * raw_fused)), 1)
             low_conf = True
             verdict = LOW_RES_VERDICT
             if low_res_warn:
                 warnings.insert(0, {"key": "low_resolution", "label": low_res_warn})
                 reasons.insert(0, low_res_warn)
+        elif (
+            is_grayscale_archival
+            and not strong
+            and not ela["splicing_suspect"]
+            and ela["regional_contrast"] < 3.5
+            and fft["hf_energy_percent"] > 8.0
+            and raw_fused >= config.BAND_HYBRID_MAX
+        ):
+            # Manipulation-safe grayscale archival guardrail (VLM-Off only):
+            # Pulls extreme ViT false positives on vintage B&W/radar footage into the Uncertain band (42-55%),
+            # while preserving full sensitivity whenever ELA splicing (>=3.5x) or low-FFT synthetic smoothing (<1.5%) occurs.
+            archival_guardrail_active = True
+            fused_pct = round(min(55.0, max(42.0, 42.0 + 0.14 * (raw_fused - 60.0))), 1)
+            verdict = calibration.standardized_verdict(fused_pct, low_confidence=False)
+            warnings.insert(0, {"key": "archival_grayscale", "label": ARCHIVAL_GRAYSCALE_WARNING})
+            reasons.insert(0, ARCHIVAL_GRAYSCALE_WARNING)
+            if neural_pct is not None:
+                reasons.insert(
+                    1,
+                    L(
+                        f"Ham nöral piksel sınıflandırıcı ({mdl_summary}; yerel füzyon %{raw_fused}) siyah-beyaz/analog grenli arşiv görüntüsünde yanlış pozitif eğilimli olduğu için Belirsiz banda (%{fused_pct}) dengelendi.",
+                        f"Raw neural pixel classifier ({mdl_summary}; local fusion {raw_fused}%) is prone to false positives on grayscale/analog archival grain and was dampened to the Uncertain band ({fused_pct}%).",
+                    ),
+                )
         else:
             fused_pct = raw_fused
             if neural_pct is not None:
@@ -821,6 +845,9 @@ def analyze_image(
         "screenshot_warning": SCREENSHOT_UI_WARNING if is_ui_screenshot else None,
         "low_resolution": low_res,
         "low_resolution_warning": low_res_warn if (low_res and not vlm_used) else None,
+        "archival_grayscale": grayscale_info,
+        "archival_guardrail_active": archival_guardrail_active,
+        "archival_warning": ARCHIVAL_GRAYSCALE_WARNING if archival_guardrail_active else None,
         "letterbox_crop": letterbox_info,
         "ui_forensics": ui_metrics,
         "ui_guardrail_overridden_by_vlm": vlm_overrode_guardrail,
@@ -828,7 +855,7 @@ def analyze_image(
         "low_confidence": low_conf,
         "ai_probability": None if low_conf else fused_pct,
         "ai_signal_score": fused_pct,
-        "neural_score": fused_pct if (is_ui_screenshot or (low_res and not vlm_used)) else neural_pct,
+        "neural_score": fused_pct if (is_ui_screenshot or (low_res and not vlm_used) or archival_guardrail_active) else neural_pct,
         "raw_neural_score": raw_neural_pct,
         "heuristic_score": forensic_score,
         "vlm_semantic_score": vlm_report["semantic_ai_probability"] if vlm_used and vlm_report else None,

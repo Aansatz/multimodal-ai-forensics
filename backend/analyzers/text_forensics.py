@@ -12,11 +12,13 @@ Modes:
         (strong native Turkish & English representation) across the entire document.
       * Produces overlapping 150-200 word / paragraph visual heatmap sections (`sections` & `chunks`).
 
-Enforces < 60-word data-sufficiency guardrail (`low_confidence: True`).
+Enforces < 60-word data-sufficiency guardrail (`low_confidence: True`), OCR/OOD guardrails,
+and academic equation/references pre-neural cleaning.
 """
 from __future__ import annotations
 
 import bisect
+import logging
 import math
 import re
 import time
@@ -24,8 +26,6 @@ from typing import Callable, List, Optional, Tuple
 
 import numpy as np
 import torch
-
-import logging
 
 from core import calibration, config, forensic_evidence, latex_cleaner, text_cleaner
 from core.i18n import BADGES, MODE_NAMES, L, warning_payload
@@ -59,6 +59,142 @@ _AI_TRANSITIONS_TR = [
     "göz önünde bulundurulduğunda", "sürdürülebilir", "kapsamlı bir şekilde",
     "aksine,", "şeffaf biçimde", "kritik avantajlar",
 ]
+
+# Academic PDF pre-neural cleaning
+_REF_HEADING_RE = re.compile(
+    r"(?:^|\n)\s*(?:(?:\d+\.?\s+)|(?:[IVX]+\.?\s+))?"
+    r"(?:References|Bibliography|Kaynakça|KAYNAKÇA|Referanslar|REFERENCES|BIBLIOGRAPHY)\s*(?:\n|$)"
+)
+_MATH_OP_RE = re.compile(r"[=+\-−±∓×÷⊗∧∂∇∫∑√≤≥≠∈∪∩∞≡→←∗′^_\\|{}α-ωΑ-ΩΛΩγλμνφθσκρξιδϵ]")
+_EQ_NUM_ONLY_RE = re.compile(r"^\(\d+(?:\.\d+)?\)$")
+_INLINE_EQ_RE = re.compile(
+    r"(?:(?<=[:;\n])|\b[A-Za-z0-9α-ωΑ-ΩΛΩ′¯˜]{1,5}\s*=\s*)"
+    r"[^\n.;!?]{18,}"
+    r"(?=(?:\s*\(\d+(?:\.\d+)?\))|(?:\s+(?:where|with|and|here|Here|In|The|This|For|Note|Thus|Therefore|Moreover|Additionally)\b)|\n|$)"
+)
+
+
+def _find_references_start(text: str) -> Optional[int]:
+    """Locate the start index of a trailing References/Bibliography/Kaynakça section."""
+    n = len(text)
+    if n < 600:
+        return None
+    min_pos = int(n * 0.45)
+    for m in _REF_HEADING_RE.finditer(text):
+        if m.start() >= min_pos and (n - m.start()) >= 120:
+            return m.start()
+    return None
+
+
+def _is_dense_math_text(segment: str) -> bool:
+    """Return True if a line or inline segment is predominantly raw mathematical notation."""
+    s = segment.strip()
+    if not s:
+        return False
+    if _EQ_NUM_ONLY_RE.match(s):
+        return True
+    math_chars = len(_MATH_OP_RE.findall(s))
+    if math_chars < 3:
+        return False
+    toks = re.findall(r"\S+", s)
+    prose_words = [w for w in re.findall(r"[A-Za-zÇĞİÖŞÜçğıöşü]+", s) if len(w) >= 4]
+    if len(toks) >= 3 and (len(prose_words) / max(1, len(toks))) < 0.28:
+        return True
+    if len(s) >= 12 and (math_chars / max(1, len(s))) >= 0.14 and len(prose_words) <= 3:
+        return True
+    return False
+
+
+def _strip_math_from_chunk(seg: str) -> str:
+    """Lightweight equation cleanup for per-section RoBERTa scoring."""
+    kept_lines: List[str] = []
+    for ln in seg.splitlines():
+        if _is_dense_math_text(ln):
+            continue
+        cleaned_ln = _INLINE_EQ_RE.sub(lambda m: " " if _is_dense_math_text(m.group(0)) else m.group(0), ln)
+        if cleaned_ln.strip():
+            kept_lines.append(cleaned_ln.strip())
+    out = re.sub(r"\s{2,}", " ", "\n".join(kept_lines)).strip()
+    return out if len(_WORD_RE.findall(out)) >= 15 else seg
+
+
+def _prepare_neural_prose(text: str) -> Tuple[str, Optional[int], List[Tuple[int, int, int, int]], dict]:
+    """Exclude trailing References and dense equation runs before neural scoring,
+    while maintaining an exact character-offset map back to the full raw document.
+    """
+    ref_start = _find_references_start(text)
+    body = text[:ref_start] if ref_start is not None else text
+
+    kept_spans: List[Tuple[int, int]] = []
+    math_stripped_chars = 0
+
+    for m_ln in re.finditer(r"[^\n]*(?:\n|$)", body):
+        ln_start, ln_end = m_ln.start(), m_ln.end()
+        if ln_start == ln_end:
+            continue
+        ln = body[ln_start:ln_end]
+        if _is_dense_math_text(ln):
+            math_stripped_chars += len(ln)
+            continue
+
+        # Also strip long reflowed inline equations inside PDF paragraphs
+        cursor = 0
+        for m_eq in _INLINE_EQ_RE.finditer(ln):
+            if _is_dense_math_text(m_eq.group(0)):
+                if m_eq.start() > cursor:
+                    kept_spans.append((ln_start + cursor, ln_start + m_eq.start()))
+                math_stripped_chars += (m_eq.end() - m_eq.start())
+                cursor = m_eq.end()
+        if cursor < len(ln):
+            kept_spans.append((ln_start + cursor, ln_end))
+
+    parts: List[str] = []
+    span_map: List[Tuple[int, int, int, int]] = []
+    new_pos = 0
+    for o0, o1 in kept_spans:
+        seg = body[o0:o1]
+        if not seg:
+            continue
+        if parts and not parts[-1].endswith((" ", "\n")) and not seg.startswith((" ", "\n")):
+            parts.append(" ")
+            new_pos += 1
+        parts.append(seg)
+        span_map.append((new_pos, new_pos + len(seg), o0, o1))
+        new_pos += len(seg)
+
+    neural_text = "".join(parts).strip()
+    ref_excluded = ref_start is not None
+    math_ratio = math_stripped_chars / max(1, len(body))
+
+    # Safety fallback: never starve Dual-LM if cleaning removed too much
+    if len(_WORD_RE.findall(neural_text)) < config.MIN_TEXT_WORDS:
+        if len(_WORD_RE.findall(body)) >= config.MIN_TEXT_WORDS:
+            return body, ref_start, [(0, len(body), 0, len(body))], {
+                "references_excluded": ref_excluded,
+                "math_stripped_ratio": 0.0,
+            }
+        return text, None, [(0, len(text), 0, len(text))], {
+            "references_excluded": False,
+            "math_stripped_ratio": 0.0,
+        }
+
+    return neural_text, ref_start, span_map, {
+        "references_excluded": ref_excluded,
+        "math_stripped_ratio": round(math_ratio, 4),
+    }
+
+
+def _remap_pos(pos: int, span_map: List[Tuple[int, int, int, int]]) -> int:
+    """Map a character offset in `neural_text` back to its exact index in `clean`."""
+    if not span_map:
+        return pos
+    starts = [s[0] for s in span_map]
+    idx = bisect.bisect_right(starts, pos) - 1
+    if idx < 0:
+        return span_map[0][2]
+    n0, n1, o0, o1 = span_map[idx]
+    delta = max(0, min(pos - n0, o1 - o0))
+    return o0 + delta
 
 
 def detect_text_language(text: str) -> str:
@@ -175,7 +311,6 @@ def build_word_sections(
     stride_words: int = 120,
 ) -> List[Tuple[int, int, str]]:
     """Split text into 150-200 word overlapping (or paragraph-aligned) windows with exact char offsets."""
-    # If text has natural paragraphs of reasonable length and total words <= 260, keep single or natural paragraphs
     word_matches = list(_WORD_RE.finditer(text))
     n = len(word_matches)
     if n == 0:
@@ -222,8 +357,9 @@ def _run_fast_roberta_classifier(
     progress: Optional[ProgressCb],
     cancelled: Optional[CancelCb],
     deadline: Optional[float] = None,
+    ref_start: Optional[int] = None,
 ) -> Tuple[float, List[dict], List[float], dict, bool]:
-    """Score EVERY section individually with batched RoBERTa (`batch_size=8`) so no sections share flat fallback scores."""
+    """Score EVERY section individually with batched RoBERTa (`batch_size=8`), excluding References & math noise."""
     work_sections = sections
     n_sec = len(work_sections)
     batch_size = 8
@@ -247,8 +383,9 @@ def _run_fast_roberta_classifier(
                 log.info("[RoBERTa] Scoring sections %d..%d/%d...", b_start + 1, b_end, n_sec)
                 if progress:
                     progress(b_start, n_sec, "classifying")
+                cleaned_segs = [_strip_math_from_chunk(seg) for _, _, seg in batch]
                 enc = res.processor(
-                    [seg for _, _, seg in batch],
+                    cleaned_segs,
                     return_tensors="pt",
                     truncation=True,
                     max_length=384,
@@ -266,10 +403,11 @@ def _run_fast_roberta_classifier(
 
                 for j, (c0, c1, seg) in enumerate(batch):
                     idx = b_start + j
-                    p_ai = round(float(probs[j, ai_idx]) * 100.0, 1)
+                    is_ref = ref_start is not None and c0 >= ref_start
+                    p_ai = 15.0 if is_ref else round(float(probs[j, ai_idx]) * 100.0, 1)
                     sec_probs.append(p_ai)
                     w_cnt = max(1, len(_WORD_RE.findall(seg)))
-                    weights.append(w_cnt)
+                    weights.append(0 if is_ref else w_cnt)
                     chunk = {
                         "index": idx + 1,
                         "tokens": int(attn_lens[j]),
@@ -277,6 +415,7 @@ def _run_fast_roberta_classifier(
                         "char_start": c0,
                         "char_end": c1,
                         "ai_probability": p_ai,
+                        "is_reference_section": is_ref,
                         "verdict": calibration.standardized_verdict(p_ai, low_confidence=False),
                         "excerpt": re.sub(r"\s+", " ", seg).strip()[:240],
                         "text": seg[:1200],
@@ -289,7 +428,10 @@ def _run_fast_roberta_classifier(
             if progress:
                 progress(n_sec, n_sec, "finalizing")
             total_w = sum(weights) or 1
-            mean_pct = sum(p * w for p, w in zip(sec_probs, weights)) / total_w
+            if sum(weights) > 0:
+                mean_pct = sum(p * w for p, w in zip(sec_probs, weights)) / total_w
+            else:
+                mean_pct = float(np.mean(sec_probs)) if sec_probs else 0.0
             mdl_info = {
                 "engine": "roberta_classifier",
                 "classifier": res.repo_id,
@@ -341,15 +483,47 @@ def _map_tokens_to_sections(
     roberta_sec_probs: Optional[List[float]] = None,
     ai_cliches: Optional[List[dict]] = None,
     human_artifacts: Optional[List[dict]] = None,
+    ref_start: Optional[int] = None,
+    ood_active: bool = False,
 ) -> List[dict]:
     """Compute distinct, locally sensitive AI probability for every section in the heatmap."""
     tok_mid = np.array([(c0 + c1) * 0.5 for c0, c1 in offsets], dtype=np.float64)
     chunks: List[dict] = []
     cliches = ai_cliches or []
     h_arts = human_artifacts or []
-    rob_mean = float(np.mean(roberta_sec_probs)) if roberta_sec_probs else 0.0
+
+    non_ref_rob = [
+        roberta_sec_probs[i]
+        for i, (c0, _, _) in enumerate(sections)
+        if roberta_sec_probs is not None and i < len(roberta_sec_probs) and (ref_start is None or c0 < ref_start)
+    ]
+    rob_mean = float(np.mean(non_ref_rob)) if non_ref_rob else 0.0
 
     for idx, (c0, c1, seg) in enumerate(sections):
+        is_ref = ref_start is not None and c0 >= ref_start
+        if is_ref:
+            # References/Bibliography sections are citation lists, not LLM prose
+            chunk = {
+                "index": idx + 1,
+                "tokens": len(_WORD_RE.findall(seg)),
+                "words": len(_WORD_RE.findall(seg)),
+                "char_start": c0,
+                "char_end": c1,
+                "ai_probability": 15.0,
+                "is_reference_section": True,
+                "verdict": {
+                    "key": "likely_human",
+                    "label": L("Kaynakça / Referans Bölümü (Hariç Tutuldu)", "References / Bibliography (Excluded)"),
+                },
+                "excerpt": re.sub(r"\s+", " ", seg).strip()[:240],
+                "text": seg[:1200],
+            }
+            if page_starts:
+                chunk["page_start"] = bisect.bisect_right(page_starts, c0)
+                chunk["page_end"] = bisect.bisect_right(page_starts, max(c0, c1 - 1))
+            chunks.append(chunk)
+            continue
+
         mask = tok_seen & (tok_mid >= c0) & (tok_mid <= c1)
         sec_stylo, _, _ = compute_text_stylometry(seg, text_lang)
         sec_mid = (c0 + c1) * 0.5
@@ -361,9 +535,12 @@ def _map_tokens_to_sections(
             lm_local = _interpolate_window_neural(sec_mid, window_reports, prior_pct)
             n_tok = len(_WORD_RE.findall(seg))
 
-        sec_neural = 0.78 * lm_local + 0.22 * prior_pct
+        if ood_active:
+            sec_neural = 0.35 * lm_local + 0.65 * prior_pct
+        else:
+            sec_neural = 0.78 * lm_local + 0.22 * prior_pct
+
         if roberta_sec_probs is not None and idx < len(roberta_sec_probs):
-            # Zero-centered local RoBERTa variation adds per-section contrast without dragging modern LLM scores down
             rob_p = roberta_sec_probs[idx]
             rob_contrast = max(-10.0, min(14.0, 0.18 * (rob_p - rob_mean)))
             sec_neural = max(1.0, min(99.0, sec_neural + rob_contrast))
@@ -379,6 +556,7 @@ def _map_tokens_to_sections(
             "char_start": c0,
             "char_end": c1,
             "ai_probability": round(sec_prob, 1),
+            "is_reference_section": False,
             "verdict": calibration.standardized_verdict(sec_prob, low_confidence=False),
             "excerpt": re.sub(r"\s+", " ", seg).strip()[:240],
             "text": seg[:1200],
@@ -423,6 +601,7 @@ def analyze_text(
             clean = md_cleaned
 
     text_lang = detect_text_language(clean)
+    ocr_info = calibration.estimate_ocr_noise(clean)
     stylo_score, stylo_metrics, stylo_bullets = compute_text_stylometry(clean, text_lang)
     n_words = stylo_metrics["word_count"]
 
@@ -444,7 +623,7 @@ def analyze_text(
             "low_confidence": True,
             "is_fragmented_or_noisy": True,
             "input_warning": input_warn,
-            "text_quality": text_quality,
+            "text_quality": {**text_quality, **ocr_info},
             "ai_probability": None,
             "neural_score": None,
             "heuristic_score": stylo_score,
@@ -485,7 +664,7 @@ def analyze_text(
             "low_confidence": True,
             "is_fragmented_or_noisy": False,
             "input_warning": warning_payload("low_confidence_text")["label"],
-            "text_quality": text_quality,
+            "text_quality": {**text_quality, **ocr_info},
             "ai_probability": None,
             "neural_score": None,
             "heuristic_score": stylo_score,
@@ -521,13 +700,14 @@ def analyze_text(
     stride_w = config.TEXT_SECTION_STRIDE[mode]
     sections = build_word_sections(clean, window_words=config.TEXT_SECTION_WORDS, stride_words=stride_w)
     sec_spans = [(c0, c1) for c0, c1, _ in sections]
+
+    # Run forensic evidence on FULL raw text so citation quirks (arXiv vs arxiv) are still caught
     pre_cliches = forensic_evidence.scan_ai_cliches(clean, page_starts=page_starts, section_spans=sec_spans, unit=unit)
     pre_human = forensic_evidence.scan_human_artifacts(clean, page_starts=page_starts, section_spans=sec_spans, unit=unit)
 
-    # Primary Neural Authority in BOTH Fast & Max Accuracy Modes:
-    #   Qwen2.5 Dual-LM (Assistant-Conditioned Binoculars + RLHF Perplexity Ratio + Length-Normalized Fast-DetectGPT Curvature),
-    #   calibrated natively for English (`text_en_*`) and Turkish (`text_tr_*`).
-    #   In English Max Accuracy Mode, RoBERTa runs strictly as a secondary non-vetoing corroboration signal.
+    # Academic Pre-Neural Cleaning: strip References & dense raw equations before Dual-LM / RoBERTa
+    neural_text, ref_start, span_map, prep_info = _prepare_neural_prose(clean)
+
     reasons: List[dict] = []
     signals: dict = {}
     raw_bino_score: Optional[float] = None
@@ -538,7 +718,7 @@ def analyze_text(
     domain_profile = f"text_{'tr' if text_lang == 'tr' else 'en'}_{size_tag}"
 
     lm = run_dual_lm_forensics(
-        clean,
+        neural_text,
         pair=pair,
         approx_params_m=approx_m,
         progress=progress,
@@ -548,10 +728,25 @@ def analyze_text(
         domain_key_override=domain_profile,
         use_assistant_prefix=True,
     )
-    lm_neural_pct = lm["calibration"]["neural_score"]
-    neural_pct = lm_neural_pct
+
     sig = lm["signals"]
-    signals = {**sig, "sub_probabilities": lm["calibration"]["components"]}
+    # Re-run calibration with log_ppl & ocr_noise_ratio guardrails enabled
+    recal = calibration.calibrate_dual_lm_signals(
+        domain_key=domain_profile,
+        binoculars_ratio=sig["binoculars_ratio"],
+        curvature_d=sig["fast_detectgpt_curvature_d"],
+        mean_log_rank=sig["mean_log_rank"],
+        top5_hit_rate=sig["top5_token_hit_rate"],
+        po_nll_ratio=sig.get("rlhf_nll_ratio"),
+        log_ppl=sig.get("observer_log_ppl"),
+        ocr_noise_ratio=ocr_info["ocr_noise_ratio"],
+    )
+    lm["calibration"] = recal
+    ood_active = bool(recal.get("ood_guardrail_active"))
+
+    lm_neural_pct = recal["neural_score"]
+    neural_pct = lm_neural_pct
+    signals = {**sig, "sub_probabilities": recal["components"], "ocr_noise_ratio": ocr_info["ocr_noise_ratio"]}
     raw_bino_score = sig["binoculars_ratio"]
     sampled = lm["sampled"]
     total_tokens = lm["n_tokens"]
@@ -565,14 +760,17 @@ def analyze_text(
     if mode == "max" and text_lang == "en":
         try:
             rob_pct, _rob_chunks, rob_sec_p, _, _ = _run_fast_roberta_classifier(
-                clean, sections, page_starts, progress=None, cancelled=cancelled, deadline=deadline
+                clean, sections, page_starts, progress=None, cancelled=cancelled, deadline=deadline, ref_start=ref_start
             )
             roberta_pct = rob_pct
             roberta_sec_probs = rob_sec_p
-            # Asymmetric secondary fusion:
-            #   1) NEVER allow an outdated RoBERTa ~0% output to veto modern LLM (Claude/Gemini/GPT-4) Dual-LM signals.
-            #   2) NEVER allow a RoBERTa false positive to override a clear Dual-LM Human score (< 44%).
-            if lm_neural_pct >= 44.0 and rob_pct > lm_neural_pct:
+            if ood_active or ocr_info["is_heavy_ocr"]:
+                # On heavily OCR-corrupted archive text, allow a clear RoBERTa Human score to help dampen OOD noise
+                if rob_pct < lm_neural_pct:
+                    neural_pct = round(0.65 * lm_neural_pct + 0.35 * rob_pct, 1)
+                else:
+                    neural_pct = lm_neural_pct
+            elif lm_neural_pct >= 44.0 and rob_pct > lm_neural_pct:
                 w_rob = 0.30 if rob_pct >= 80.0 else 0.18
                 neural_pct = round((1.0 - w_rob) * lm_neural_pct + w_rob * rob_pct, 1)
             else:
@@ -583,13 +781,21 @@ def analyze_text(
         except Exception as exc:
             log.warning("Secondary English RoBERTa pass skipped: %r", exc)
 
-    fused_pct = calibration.fuse_scores(neural_pct, stylo_score)
+    raw_fused_pct = calibration.fuse_scores(neural_pct, stylo_score)
+
+    # Remap token/window offsets from `neural_text` back to `clean`
+    remapped_offsets = [(_remap_pos(c0, span_map), _remap_pos(c1, span_map)) for c0, c1 in lm["offsets"]]
+    remapped_windows = [
+        {**w, "char_mid": _remap_pos(int(w.get("char_mid", 0)), span_map)}
+        for w in lm["windows"]
+    ]
+
     chunks = _map_tokens_to_sections(
         sections,
-        lm["offsets"],
+        remapped_offsets,
         lm["token_ai_likelihood"],
         lm["token_seen"],
-        lm["windows"],
+        remapped_windows,
         neural_pct,
         stylo_score,
         text_lang,
@@ -597,30 +803,75 @@ def analyze_text(
         roberta_sec_probs=roberta_sec_probs,
         ai_cliches=pre_cliches,
         human_artifacts=pre_human,
+        ref_start=ref_start,
+        ood_active=ood_active,
     )
+
+    # Check if AI clichés are localized to Abstract (first 14%) or Conclusion/Acknowledgements (last 30%)
+    n_len = max(1, len(clean))
+    if pre_cliches:
+        edge_hits = sum(
+            1 for c in pre_cliches
+            if c.get("char_start", 0) <= n_len * 0.14 or c.get("char_start", 0) >= n_len * 0.70
+        )
+        localized_ai_polish = (edge_hits / len(pre_cliches)) >= 0.70
+    else:
+        localized_ai_polish = False
+
+    non_ref_sec_scores = [c["ai_probability"] for c in chunks if not c.get("is_reference_section")]
+    guard = calibration.apply_document_guardrails(
+        fused_pct=raw_fused_pct,
+        neural_pct=neural_pct,
+        heuristic_pct=stylo_score,
+        rlhf_ai_pct=recal["components"].get("rlhf_alignment_ai_pct"),
+        burstiness_cv=stylo_metrics.get("burstiness_cv"),
+        human_clue_count=len(pre_human),
+        ai_clue_count=len(pre_cliches),
+        localized_ai_polish=localized_ai_polish,
+        ocr_info=ocr_info,
+        log_ppl=sig.get("observer_log_ppl"),
+        section_scores=non_ref_sec_scores,
+    )
+    fused_pct = guard["ai_probability"]
+
+    # Emit localized alert box if OCR/high-PPL guardrail fired
+    alert_banner: Optional[dict] = None
+    if guard["alerts_tr"]:
+        alert_banner = L(guard["alerts_tr"][0], guard["alerts_en"][0])
+        warnings.insert(0, {"key": "ocr_calibration_guardrail", "label": alert_banner})
+        reasons.append(alert_banner)
+
+    if prep_info["references_excluded"] or prep_info["math_stripped_ratio"] >= 0.04:
+        reasons.append(L(
+            f"Akademik ön temizleme: {'Kaynakça bölümü nöral pencereden hariç tutuldu' if prep_info['references_excluded'] else 'Metin ayrıştırıldı'}"
+            + (', yoğun denklem satırları temizlendi.' if prep_info['math_stripped_ratio'] >= 0.04 else '.'),
+            f"Academic pre-cleaning: {'References section excluded from neural window' if prep_info['references_excluded'] else 'Prose isolated'}"
+            + (', dense math/equation lines stripped.' if prep_info['math_stripped_ratio'] >= 0.04 else '.'),
+        ))
+
     reasons.extend([
         L(
             f"Binoculars çapraz-şaşkınlık oranı: {sig['binoculars_ratio']:.4f} "
             f"(log-PPL {sig['observer_log_ppl']:.3f} / X-PPL {sig['cross_log_ppl']:.3f}) → "
-            f"%{lm['calibration']['components']['binoculars_ai_pct']} AI sinyali.",
+            f"%{recal['components']['binoculars_ai_pct']} AI sinyali.",
             f"Binoculars cross-perplexity ratio: {sig['binoculars_ratio']:.4f} "
             f"(log-PPL {sig['observer_log_ppl']:.3f} / X-PPL {sig['cross_log_ppl']:.3f}) → "
-            f"{lm['calibration']['components']['binoculars_ai_pct']}% AI signal.",
+            f"{recal['components']['binoculars_ai_pct']}% AI signal.",
         ),
         L(
             f"Fast-DetectGPT koşullu olasılık eğriliği (d₁₀₀): {sig['fast_detectgpt_curvature_d']:+.2f} → "
-            f"%{lm['calibration']['components']['curvature_ai_pct']} AI sinyali.",
+            f"%{recal['components']['curvature_ai_pct']} AI sinyali.",
             f"Fast-DetectGPT conditional probability curvature (d₁₀₀): {sig['fast_detectgpt_curvature_d']:+.2f} → "
-            f"{lm['calibration']['components']['curvature_ai_pct']}% AI signal.",
+            f"{recal['components']['curvature_ai_pct']}% AI signal.",
         ),
     ])
-    if "rlhf_nll_ratio" in sig and "rlhf_alignment_ai_pct" in lm["calibration"]["components"]:
+    if "rlhf_nll_ratio" in sig and "rlhf_alignment_ai_pct" in recal["components"]:
         reasons.append(
             L(
                 f"RLHF Asistan/Temel model olasılık uyumu (P/O): {sig['rlhf_nll_ratio']:.4f} → "
-                f"%{lm['calibration']['components']['rlhf_alignment_ai_pct']} AI hizalanma sinyali.",
+                f"%{recal['components']['rlhf_alignment_ai_pct']} AI hizalanma sinyali.",
                 f"RLHF Assistant-to-Base likelihood ratio (P/O): {sig['rlhf_nll_ratio']:.4f} → "
-                f"{lm['calibration']['components']['rlhf_alignment_ai_pct']}% AI alignment signal.",
+                f"{recal['components']['rlhf_alignment_ai_pct']}% AI alignment signal.",
             )
         )
     reasons.append(
@@ -641,9 +892,13 @@ def analyze_text(
         warnings.append(warning_payload("sampled"))
 
     reasons.append(L(
-        f"Kalibre füzyon: %85 Nöral (%{neural_pct}) + %15 İstatistiksel Stilometri (%{stylo_score}) = %{fused_pct}.",
-        f"Calibrated fusion: 85% Neural ({neural_pct}%) + 15% Statistical Stylometry ({stylo_score}%) = {fused_pct}%.",
+        f"Kalibre füzyon: %85 Nöral (%{neural_pct}) + %15 İstatistiksel Stilometri (%{stylo_score}) = %{raw_fused_pct}"
+        + (f" → Kalkan sonrası %{fused_pct}." if fused_pct != raw_fused_pct else "."),
+        f"Calibrated fusion: 85% Neural ({neural_pct}%) + 15% Statistical Stylometry ({stylo_score}%) = {raw_fused_pct}%"
+        + (f" → Post-guardrail {fused_pct}%." if fused_pct != raw_fused_pct else "."),
     ))
+    for nt, ne in zip(guard["notes_tr"], guard["notes_en"]):
+        reasons.append(L(nt, ne))
     reasons.extend(stylo_bullets)
     warnings.append(warning_payload("heuristic_only"))
 
@@ -669,8 +924,8 @@ def analyze_text(
         "detected_language": text_lang,
         "low_confidence": False,
         "is_fragmented_or_noisy": False,
-        "input_warning": None,
-        "text_quality": text_quality,
+        "input_warning": alert_banner,
+        "text_quality": {**text_quality, **ocr_info, **prep_info},
         "ai_probability": fused_pct,
         "neural_score": neural_pct,
         "heuristic_score": stylo_score,

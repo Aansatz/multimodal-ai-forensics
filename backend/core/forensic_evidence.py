@@ -3,7 +3,7 @@
 Fast, CPU-friendly (zero extra heavy models) linguistic & document forensics scanner that
 pinpoints exact quotes and page/slide/section numbers for:
   A) AI-Polish & LLM Cliché signatures (English & Turkish)
-  B) Organic Human-Authorship & Revision Counter-Evidence:
+  B) Organic Human-Authorship & Revision Counter-Evidence (with OCR-garble filtering):
        1. Accidental duplicate words, stem/suffix stutter typos ("quantum antum"),
           short-window content echoes ("observations coming from observations"),
           and missing-space fused tokens ("rotatingAdS")
@@ -22,7 +22,6 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from core.i18n import L
 
 # --------------------------------------------------------------------------- A. AI-Polish & LLM Clichés
-# High-precision LLM academic & prose clichés (case-insensitive phrase / regex patterns)
 AI_CLICHE_PATTERNS_EN: List[Tuple[str, re.Pattern]] = [
     ("intricate interplay", re.compile(r"\bintricate\s+interplay\b", re.I)),
     ("intricate relationship", re.compile(r"\bintricate\s+relationships?\b", re.I)),
@@ -127,6 +126,13 @@ _ECHO_STOPWORDS = {
     "tarafından", "arasında", "üzerinde", "hakkında", "dolayısıyla", "özellikle",
 }
 
+_VOWELS_RE = re.compile(r"[aeiouyAEIOUYöüıİÖÜ]")
+_OCR_STRAY_SYM_RE = re.compile(r"[~«»°•·¬¦<>|\\`]")
+_OCR_BROKEN_TOK_RE = re.compile(
+    r"[A-Za-z][;:!~«»°•><|][A-Za-z]|[a-z]{2,}[0-9][a-z]{2,}|[A-Za-z]\.[A-Za-z]{2,}\.[A-Za-z]"
+)
+_VALID_START_3CONS = ("str", "spr", "spl", "scr", "shr", "thr", "sch", "chr", "phr", "sph")
+
 # Token match with positions for prose scanning
 _PROSE_TOKEN_RE = re.compile(r"[A-Za-zÇĞİÖŞÜçğıöşü][A-Za-zÇĞİÖŞÜçğıöşü0-9'-]{1,40}")
 _FUSED_CAMEL_RE = re.compile(r"\b([a-zçğıöşü]{4,})([A-ZÇĞİÖŞÜ][A-Za-zÇĞİÖŞÜçğıöşü]{1,24})\b")
@@ -137,6 +143,72 @@ _ARXIV_TAG_RE = re.compile(r"\b(arXiv|arxiv|ArXiv|ARXIV)\s*:\s*([0-9]{4}[.,][0-9
 _ARXIV_COMMA_ID_RE = re.compile(r"\b(?:arXiv|arxiv)\s*:\s*[0-9]{4},[0-9]{4,5}\b")
 _ARXIV_SPACE_ID_RE = re.compile(r"\b(?:arXiv|arxiv)\s*:\s+[0-9]{4}\.[0-9]{4,5}\b|\b(?:arXiv|arxiv)\s*:[a-z-]+/\s+[0-9]{7}\b")
 _CITATION_SPACE_QUIRK_RE = re.compile(r"\[\s+\d+(?:\s*,\s*\d+)*\]|\[\d+\s+,\s*\d+\]|\\cite\{[^}]+\}|\b(?:et\s+al)\s+(?=[A-Z0-9(\[])")
+
+
+def _is_ocr_garble_window(text: str, start: int, end: int, pad: int = 55) -> bool:
+    """Detect whether the surrounding text window is heavily corrupted by scanner/OCR noise."""
+    w0 = max(0, start - pad)
+    w1 = min(len(text), end + pad)
+    win = text[w0:w1]
+    if not win:
+        return False
+
+    # 1. Stray scanner symbols (~, «, °, •, ·, >, <, |, \)
+    if len(_OCR_STRAY_SYM_RE.findall(win)) >= 2:
+        return True
+
+    # 2. Broken mid-word punctuation or digits inside words (e.g. "dCJ:etfbcd", "4d9inotio9", "1.e1;ter")
+    if len(_OCR_BROKEN_TOK_RE.findall(win)) >= 2:
+        return True
+
+    # 3. Direct attachment of broken punctuation right before/after the matched token (e.g. "ohltTiai:d")
+    if end < len(text) - 1 and text[end] in ":;.,!~" and text[end + 1].isalpha():
+        return True
+    if start > 1 and text[start - 1] in ":;.,!~" and text[start - 2].isalpha():
+        return True
+
+    # 4. High ratio of non-standard/noisy tokens in local window
+    toks = re.findall(r"\S+", win)
+    if len(toks) >= 5:
+        weird_toks = 0
+        for tk in toks:
+            clean_tk = tk.strip("()[]{}.,:;\"'!?")
+            if not clean_tk:
+                continue
+            if _OCR_BROKEN_TOK_RE.search(clean_tk) or _OCR_STRAY_SYM_RE.search(tk):
+                weird_toks += 1
+            elif re.match(r"^[a-z]{2,}[A-Z]{2,}[a-z]*$", clean_tk) and clean_tk.lower() not in _KNOWN_CAMEL_BRANDS:
+                weird_toks += 1
+        if weird_toks / len(toks) >= 0.22:
+            return True
+
+    return False
+
+
+def _looks_like_ocr_fused_token(prefix: str, suffix: str) -> bool:
+    """Filter out obvious OCR garble tokens (e.g. 'ctfeOU', 'stolJs', 'ohltTiai') from fused_typo hits."""
+    # Both halves of a genuine fused word should contain at least one vowel (unless suffix is a known acronym)
+    known_short_acronyms = {"GR", "UV", "IR", "AI", "ML", "QFT", "CFT", "PDF", "OCR", "LLM", "FFT", "ELA", "TR", "EN"}
+    if not _VOWELS_RE.search(prefix):
+        return True
+    if not _VOWELS_RE.search(suffix) and suffix not in known_short_acronyms:
+        return True
+
+    # Reject impossible 3-consonant word starts (like "ctfe") unless common English clusters
+    low_p = prefix.lower()
+    if re.match(r"^[bcdfghjklmnpqrstvwxyz]{3,}", low_p) and not low_p.startswith(_VALID_START_3CONS):
+        return True
+    # Reject 4+ consecutive consonants anywhere inside prefix or suffix
+    if re.search(r"[bcdfghjklmnpqrstvwxyz]{4,}", low_p):
+        return True
+    if re.search(r"[bcdfghjklmnpqrstvwxyz]{4,}", suffix.lower()):
+        return True
+
+    # Reject random short all-caps 2-letter OCR suffix like "ctfeOU" unless known acronym
+    if len(suffix) == 2 and suffix.isupper() and suffix not in known_short_acronyms:
+        return True
+
+    return False
 
 
 def _location_for_offset(
@@ -175,7 +247,6 @@ def _location_for_offset(
 def _clean_quote(text: str, start: int, end: int, pad: int = 55) -> str:
     q0 = max(0, start - pad)
     q1 = min(len(text), end + pad)
-    # Snap gently to nearest whitespace boundaries
     while q0 > 0 and q0 > start - pad - 15 and not text[q0].isspace():
         q0 -= 1
     while q1 < len(text) and q1 < end + pad + 15 and not text[q1].isspace():
@@ -285,12 +356,13 @@ def scan_human_artifacts(
 
             # (1a) Exact immediate word duplication ("the the", "from from")
             if lw1 == lw2 and len(lw1) >= 2 and lw1 not in _VALID_DOUBLE_WORDS and lw1.isalpha():
-                _add(
-                    s1, e2, "duplicate_word",
-                    "Tekrarlayan Kelime Hatası (İnsan Düzeltme İzi)",
-                    "Accidental Duplicate Word Typo",
-                    f"{w1} {w2}",
-                )
+                if not _is_ocr_garble_window(prose_text, s1, e2):
+                    _add(
+                        s1, e2, "duplicate_word",
+                        "Tekrarlayan Kelime Hatası (İnsan Düzeltme İzi)",
+                        "Accidental Duplicate Word Typo",
+                        f"{w1} {w2}",
+                    )
                 continue
 
             # (1b) Suffix / prefix stutter typo ("quantum antum", "asymptotically totically")
@@ -303,12 +375,13 @@ def scan_human_artifacts(
                 and (lw1.endswith(lw2) or lw1.startswith(lw2))
                 and lw2 not in _COMMON_SUBWORDS
             ):
-                _add(
-                    s1, e2, "stutter_typo",
-                    "Kısmi Hece/Kök Tekrarı Yazım Hatası",
-                    "Truncated Word-Stem Stutter Typo",
-                    f"{w1} {w2}",
-                )
+                if not _is_ocr_garble_window(prose_text, s1, e2):
+                    _add(
+                        s1, e2, "stutter_typo",
+                        "Kısmi Hece/Kök Tekrarı Yazım Hatası",
+                        "Truncated Word-Stem Stutter Typo",
+                        f"{w1} {w2}",
+                    )
                 continue
 
         # (1c) Short-window clumsy content-word echo ("observations coming from observations")
@@ -325,23 +398,29 @@ def scan_human_artifacts(
                 ):
                     if gap == 2 and tokens[i + 1][0].lower() in _PARALLEL_CONNECTORS:
                         continue
-                    _add(
-                        s1, ek, "short_window_echo",
-                        "Kısa Mesafede Organik Kelime Tekrarı",
-                        "Short-Window Revision Word Echo",
-                        prose_text[s1:ek],
-                    )
+                    if not _is_ocr_garble_window(prose_text, s1, ek):
+                        _add(
+                            s1, ek, "short_window_echo",
+                            "Kısa Mesafede Organik Kelime Tekrarı",
+                            "Short-Window Revision Word Echo",
+                            prose_text[s1:ek],
+                        )
                     break
 
     # (1d) Missing-space fused camelCase typo in prose ("rotatingAdS", "horizonOf")
+    # Guarded against scanner/OCR garble (e.g. "ctfeOU", "stolJs", "ohltTiai")
     for m in _FUSED_CAMEL_RE.finditer(prose_text):
         full_tok = m.group(0)
+        prefix, suffix = m.group(1), m.group(2)
         if full_tok.lower() in _KNOWN_CAMEL_BRANDS:
             continue
-        # Skip code-like identifiers preceded/followed by (), _, ., /
         c_before = prose_text[m.start() - 1] if m.start() > 0 else " "
         c_after = prose_text[m.end()] if m.end() < len(prose_text) else " "
         if c_before in "_./\\(@" or c_after in "(_/\\":
+            continue
+        if _looks_like_ocr_fused_token(prefix, suffix):
+            continue
+        if _is_ocr_garble_window(prose_text, m.start(), m.end()):
             continue
         _add(
             m.start(), m.end(), "fused_typo",
@@ -380,7 +459,6 @@ def scan_human_artifacts(
             if tag not in by_case:
                 by_case[tag] = (m.start(), m.end(), m.group(0))
         if len(by_case) >= 2:
-            # Report the non-standard casing variant (e.g. `arxiv:` alongside `arXiv:`)
             variants = sorted(by_case.keys())
             non_std = next((k for k in variants if k != "arXiv"), variants[0])
             ps, pe, matched = by_case[non_std]
@@ -408,12 +486,13 @@ def scan_human_artifacts(
         )
 
     for m in _CITATION_SPACE_QUIRK_RE.finditer(text):
-        _add(
-            m.start(), m.end(), "citation_formatting_quirk",
-            "Elle Düzenlenmiş Atıf / Kaynakça Biçim Kusuru",
-            "Manual Citation / Reference Formatting Quirk",
-            m.group(0),
-        )
+        if not _is_ocr_garble_window(text, m.start(), m.end()):
+            _add(
+                m.start(), m.end(), "citation_formatting_quirk",
+                "Elle Düzenlenmiş Atıf / Kaynakça Biçim Kusuru",
+                "Manual Citation / Reference Formatting Quirk",
+                m.group(0),
+            )
 
     findings.sort(key=lambda x: x["char_start"])
     return findings[:max_items]
@@ -435,7 +514,6 @@ def classify_section_roles(text: str, chunks: List[dict]) -> Dict[int, str]:
         return {}
     ref_cutoff = _find_references_cutoff(text)
 
-    # Locate heading character offsets
     heading_locs: Dict[str, int] = {}
     for role, rx in _ROLE_HEADINGS:
         matches = list(rx.finditer(text[:ref_cutoff]))
@@ -453,7 +531,7 @@ def classify_section_roles(text: str, chunks: List[dict]) -> Dict[int, str]:
         c0 = ch.get("char_start", 0)
         c1 = ch.get("char_end", c0)
         seg_low = (ch.get("text") or ch.get("excerpt") or "").lower()
-        if c0 >= ref_cutoff:
+        if c0 >= ref_cutoff or ch.get("is_reference_section"):
             roles[idx] = "references"
             continue
         if "acknowledg" in seg_low or "teşekkür" in seg_low:
@@ -506,7 +584,6 @@ def diagnose_style_shift(
 
     framing_vals = by_role["abstract"] + by_role["conclusion"] + by_role["acknowledgements"]
     if not framing_vals and len(chunks) >= 5:
-        # Fallback when explicit headings were stripped: compare first + last non-reference chunks vs middle core
         non_ref = [float(ch["ai_probability"]) for i, ch in enumerate(chunks) if roles.get(i) != "references" and ch.get("ai_probability") is not None]
         if len(non_ref) >= 5:
             framing_vals = [non_ref[0], non_ref[-1]]
@@ -516,9 +593,10 @@ def diagnose_style_shift(
 
     framing_avg = _avg(framing_vals)
 
-    # Count clichés landing in framing sections vs core body
-    cliche_secs = {c["section"] - 1 for c in ai_cliches}
-    framing_cliches = sum(1 for c in ai_cliches if roles.get(c["section"] - 1) in ("abstract", "introduction", "conclusion", "acknowledgements"))
+    framing_cliches = sum(
+        1 for c in ai_cliches
+        if roles.get(c["section"] - 1) in ("abstract", "introduction", "conclusion", "acknowledgements")
+    )
     n_cliches = len(ai_cliches)
     n_human = len(human_artifacts)
     ov = overall_ai_pct if overall_ai_pct is not None else 50.0
@@ -531,6 +609,13 @@ def diagnose_style_shift(
     if not polishing_shift and (body_avg or ov) < 55.0 and n_cliches >= 2 and n_human >= 1:
         polishing_shift = True
     if not polishing_shift and framing_cliches >= 1 and n_human >= 2 and (body_avg is None or body_avg < 58.0):
+        polishing_shift = True
+    if (
+        not polishing_shift
+        and framing_cliches >= 2
+        and n_human >= 3
+        and (ov < 60.0 or (framing_avg is not None and body_avg is not None and framing_avg - body_avg >= 10.0))
+    ):
         polishing_shift = True
 
     if polishing_shift:
